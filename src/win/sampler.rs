@@ -9,7 +9,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::disasm::disassemble_window;
-use crate::model::{BranchArc, DecodedInsn, Registers, StackSlot, SyntaxMode};
+use crate::model::{
+    BranchArc, DecodedInsn, MemoryDump, MemoryTarget, Registers, StackSlot, SyntaxMode,
+};
 use crate::win::memory::{read_process_memory, SymbolCache};
 use crate::win::SafeHandle;
 
@@ -77,25 +79,30 @@ pub fn capture_from_context(
     syntax: SyntaxMode,
     sym_cache: &mut SymbolCache,
     prev_stack: &[StackSlot],
+    mem_target: &MemoryTarget,
+    prev_mem: Option<&MemoryDump>,
+    override_addr: Option<u64>,
 ) -> (
     Registers,
     Vec<DecodedInsn>,
     Vec<BranchArc>,
     Vec<StackSlot>,
     Option<String>,
+    Option<MemoryDump>,
+    Vec<String>,
 ) {
     let regs = context_to_registers(ctx);
     let rip = regs.rip;
+    let disasm_center = override_addr.unwrap_or(rip);
 
-    // Read code window around RIP: 64 bytes before + 128 bytes from RIP forward.
-    let pre = rip.min(64);
-    let base_addr = rip - pre;
+    // Read code window around center: 64 bytes before + 128 bytes forward.
+    let pre = disasm_center.min(64);
+    let base_addr = disasm_center - pre;
     let mut code_buf = [0u8; 192];
     let mut read_len = read_process_memory(proc_handle, base_addr, &mut code_buf);
     let (actual_base, actual_len) = if read_len <= pre as usize {
-        // Pre-RIP page wasn't readable; read directly starting at RIP.
-        read_len = read_process_memory(proc_handle, rip, &mut code_buf[..128]);
-        (rip, read_len)
+        read_len = read_process_memory(proc_handle, disasm_center, &mut code_buf[..128]);
+        (disasm_center, read_len)
     } else {
         (base_addr, read_len)
     };
@@ -103,15 +110,174 @@ pub fn capture_from_context(
     let (disasm, branch_arcs) = disassemble_window(
         &code_buf[..actual_len],
         actual_base,
-        rip,
+        disasm_center,
         syntax,
         &mut |addr| sym_cache.resolve(proc_handle, pid, addr),
     );
 
     let current_symbol = sym_cache.resolve(proc_handle, pid, rip);
     let stack = read_stack_slots(proc_handle, pid, regs.rsp, sym_cache, prev_stack);
+    let memory_dump = read_memory_dump(proc_handle, &regs, mem_target, prev_mem);
+    let rip_insn = disasm.iter().find(|i| i.address == rip);
+    let inline_derefs = build_inline_derefs(proc_handle, pid, &regs, rip_insn, sym_cache);
 
-    (regs, disasm, branch_arcs, stack, current_symbol)
+    (
+        regs,
+        disasm,
+        branch_arcs,
+        stack,
+        current_symbol,
+        memory_dump,
+        inline_derefs,
+    )
+}
+
+pub fn reg_value_by_name(regs: &Registers, name: &str) -> Option<u64> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "RAX" | "EAX" => Some(regs.rax),
+        "RBX" | "EBX" => Some(regs.rbx),
+        "RCX" | "ECX" => Some(regs.rcx),
+        "RDX" | "EDX" => Some(regs.rdx),
+        "RSI" | "ESI" => Some(regs.rsi),
+        "RDI" | "EDI" => Some(regs.rdi),
+        "RBP" | "EBP" => Some(regs.rbp),
+        "RSP" | "ESP" => Some(regs.rsp),
+        "R8" | "R8D" => Some(regs.r8),
+        "R9" | "R9D" => Some(regs.r9),
+        "R10" | "R10D" => Some(regs.r10),
+        "R11" | "R11D" => Some(regs.r11),
+        "R12" | "R12D" => Some(regs.r12),
+        "R13" | "R13D" => Some(regs.r13),
+        "R14" | "R14D" => Some(regs.r14),
+        "R15" | "R15D" => Some(regs.r15),
+        "RIP" => Some(regs.rip),
+        _ => None,
+    }
+}
+
+pub fn read_memory_dump(
+    proc_handle: HANDLE,
+    regs: &Registers,
+    target: &MemoryTarget,
+    prev: Option<&MemoryDump>,
+) -> Option<MemoryDump> {
+    let (base_addr, label) = match target {
+        MemoryTarget::FollowRegister(reg) => {
+            let addr = reg_value_by_name(regs, reg)?;
+            (addr, format!("{reg} (0x{addr:016X})"))
+        }
+        MemoryTarget::FixedAddress(addr) => (*addr, format!("0x{addr:016X}")),
+    };
+
+    if base_addr < 0x10000 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; 256];
+    let n = read_process_memory(proc_handle, base_addr, &mut buf);
+    if n == 0 {
+        return None;
+    }
+    buf.truncate(n);
+
+    let prev_bytes = prev
+        .filter(|p| p.base_addr == base_addr)
+        .map(|p| p.bytes.clone())
+        .unwrap_or_default();
+
+    Some(MemoryDump {
+        base_addr,
+        bytes: buf,
+        prev_bytes,
+        label,
+    })
+}
+
+pub fn build_inline_derefs(
+    proc_handle: HANDLE,
+    pid: u32,
+    regs: &Registers,
+    rip_insn: Option<&DecodedInsn>,
+    sym_cache: &mut SymbolCache,
+) -> Vec<String> {
+    let Some(insn) = rip_insn else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+
+    for rname in insn.regs_read.iter().chain(insn.regs_written.iter()) {
+        let up = rname.trim().to_ascii_uppercase();
+        if up == "RIP" || up == "EFLAGS" || up == "RFLAGS" || seen.contains(&up) {
+            continue;
+        }
+        let Some(val) = reg_value_by_name(regs, &up) else {
+            continue;
+        };
+        seen.push(up.clone());
+        if !(0x10000..0x0000_7FFF_FFFF_FFFF).contains(&val) {
+            continue;
+        }
+
+        if let Some(sym) = sym_cache.resolve(proc_handle, pid, val) {
+            out.push(format!("{up} -> {sym}"));
+        } else {
+            let mut buf = [0u8; 64];
+            let n = read_process_memory(proc_handle, val, &mut buf);
+            if n >= 8 {
+                if let Some(utf16_s) = try_decode_utf16_preview(&buf[..n]) {
+                    out.push(format!("{up} -> L\"{utf16_s}\""));
+                } else if let Some(ascii_s) = try_decode_ascii_preview(&buf[..n]) {
+                    out.push(format!("{up} -> \"{ascii_s}\""));
+                } else {
+                    let qword = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                    out.push(format!("[{up}] = 0x{qword:016X}"));
+                }
+            }
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+fn try_decode_utf16_preview(buf: &[u8]) -> Option<String> {
+    let pairs = (buf.len() / 2).min(28);
+    let mut u16s = Vec::with_capacity(pairs);
+    for i in 0..pairs {
+        let ch = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+        if ch == 0 {
+            break;
+        }
+        if !(0x20..=0x7E).contains(&ch) {
+            return None;
+        }
+        u16s.push(ch);
+    }
+    if u16s.len() >= 4 {
+        Some(String::from_utf16_lossy(&u16s))
+    } else {
+        None
+    }
+}
+
+fn try_decode_ascii_preview(buf: &[u8]) -> Option<String> {
+    let mut chars = Vec::new();
+    for &b in buf.iter().take(36) {
+        if b == 0 {
+            break;
+        }
+        if !(0x20..=0x7E).contains(&b) {
+            return None;
+        }
+        chars.push(b as char);
+    }
+    if chars.len() >= 4 {
+        Some(chars.into_iter().collect())
+    } else {
+        None
+    }
 }
 
 pub fn read_stack_slots(
@@ -187,8 +353,11 @@ pub struct SampleResult {
     pub branch_arcs: Vec<BranchArc>,
     pub stack: Vec<StackSlot>,
     pub current_symbol: Option<String>,
+    pub memory_dump: Option<MemoryDump>,
+    pub inline_derefs: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sample_thread(
     proc_handle: HANDLE,
     pid: u32,
@@ -196,6 +365,9 @@ pub fn sample_thread(
     syntax: SyntaxMode,
     sym_cache: &mut SymbolCache,
     prev_stack: &[StackSlot],
+    mem_target: &MemoryTarget,
+    prev_mem: Option<&MemoryDump>,
+    override_addr: Option<u64>,
 ) -> Result<SampleResult, String> {
     unsafe {
         let th = OpenThread(
@@ -230,8 +402,18 @@ pub fn sample_thread(
             ));
         }
 
-        let (regs, disasm, branch_arcs, stack, current_symbol) =
-            capture_from_context(proc_handle, pid, &ctx.0, syntax, sym_cache, prev_stack);
+        let (regs, disasm, branch_arcs, stack, current_symbol, memory_dump, inline_derefs) =
+            capture_from_context(
+                proc_handle,
+                pid,
+                &ctx.0,
+                syntax,
+                sym_cache,
+                prev_stack,
+                mem_target,
+                prev_mem,
+                override_addr,
+            );
 
         Ok(SampleResult {
             regs,
@@ -239,6 +421,8 @@ pub fn sample_thread(
             branch_arcs,
             stack,
             current_symbol,
+            memory_dump,
+            inline_derefs,
         })
     }
 }

@@ -3,14 +3,21 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, ReadProcessMemory, WriteProcessMemory,
+};
+use windows_sys::Win32::System::Memory::{
+    VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
+    PAGE_GUARD, PAGE_NOACCESS,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumDeviceDrivers, K32EnumProcessModulesEx, K32GetDeviceDriverBaseNameW,
     K32GetDeviceDriverFileNameW, K32GetModuleBaseNameW, K32GetModuleInformation,
     LIST_MODULES_64BIT, MODULEINFO,
 };
 
+use crate::model::{ExportEntry, MemoryHit, ModuleEntry, SearchQuery};
 use crate::win::wide_to_string;
 
 pub fn read_process_memory(handle: HANDLE, addr: u64, buf: &mut [u8]) -> usize {
@@ -226,6 +233,275 @@ impl SymbolCache {
 
         Some(format!("{mod_short}+0x{rva:X}"))
     }
+
+    pub fn list_modules(&mut self, handle: HANDLE, pid: u32) -> Vec<ModuleEntry> {
+        self.ensure_loaded(handle, pid);
+        let mut out: Vec<ModuleEntry> = self
+            .modules
+            .iter()
+            .map(|m| ModuleEntry {
+                name: m.name.clone(),
+                base: m.base,
+                size: m.size,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        out
+    }
+
+    pub fn list_exports(
+        &mut self,
+        handle: HANDLE,
+        pid: u32,
+        module_name: &str,
+        filter: &str,
+    ) -> Vec<ExportEntry> {
+        self.ensure_loaded(handle, pid);
+        let q_mod = module_name.to_ascii_lowercase();
+        let Some(idx) = self.modules.iter().position(|m| {
+            let lower = m.name.to_ascii_lowercase();
+            lower == q_mod
+                || lower
+                    .strip_suffix(".dll")
+                    .or_else(|| lower.strip_suffix(".exe"))
+                    == Some(q_mod.as_str())
+        }) else {
+            return Vec::new();
+        };
+
+        if !self.modules[idx].exports_loaded {
+            let base = self.modules[idx].base;
+            self.modules[idx].exports = parse_remote_pe_exports(handle, base);
+            self.modules[idx].exports_loaded = true;
+        }
+
+        let m = &self.modules[idx];
+        let f_low = filter.to_ascii_lowercase();
+        m.exports
+            .iter()
+            .filter(|(_, name)| f_low.is_empty() || name.to_ascii_lowercase().contains(&f_low))
+            .take(500)
+            .map(|&(rva, ref name)| ExportEntry {
+                name: name.clone(),
+                address: m.base.saturating_add(rva as u64),
+                rva,
+            })
+            .collect()
+    }
+
+    pub fn resolve_name_to_addr(&mut self, handle: HANDLE, pid: u32, spec: &str) -> Option<u64> {
+        self.ensure_loaded(handle, pid);
+        let trimmed = spec.trim();
+        if let Some((mod_part, fn_part)) = trimmed.split_once('!') {
+            let q_mod = mod_part.trim().to_ascii_lowercase();
+            let q_fn = fn_part.trim().to_ascii_lowercase();
+            let idx = self.modules.iter().position(|m| {
+                let lower = m.name.to_ascii_lowercase();
+                let short = lower
+                    .strip_suffix(".dll")
+                    .or_else(|| lower.strip_suffix(".exe"))
+                    .unwrap_or(&lower);
+                lower == q_mod || short == q_mod
+            })?;
+            if !self.modules[idx].exports_loaded {
+                let base = self.modules[idx].base;
+                self.modules[idx].exports = parse_remote_pe_exports(handle, base);
+                self.modules[idx].exports_loaded = true;
+            }
+            let m = &self.modules[idx];
+            if let Some(&(rva, _)) = m
+                .exports
+                .iter()
+                .find(|(_, name)| name.to_ascii_lowercase() == q_fn)
+                .or_else(|| {
+                    m.exports
+                        .iter()
+                        .find(|(_, name)| name.to_ascii_lowercase().contains(&q_fn))
+                })
+            {
+                return Some(m.base.saturating_add(rva as u64));
+            }
+            None
+        } else {
+            let q_mod = trimmed.to_ascii_lowercase();
+            self.modules
+                .iter()
+                .find(|m| {
+                    let lower = m.name.to_ascii_lowercase();
+                    let short = lower
+                        .strip_suffix(".dll")
+                        .or_else(|| lower.strip_suffix(".exe"))
+                        .unwrap_or(&lower);
+                    lower == q_mod || short == q_mod
+                })
+                .map(|m| m.base)
+        }
+    }
+}
+
+pub fn write_process_byte_with_protect(handle: HANDLE, addr: u64, byte: u8) -> Result<u8, String> {
+    if handle.is_null() || addr == 0 {
+        return Err("Invalid process handle or address".to_string());
+    }
+    let mut orig = [0u8; 1];
+    if read_process_memory(handle, addr, &mut orig) != 1 {
+        return Err(format!("Cannot read memory at 0x{addr:X}"));
+    }
+
+    let mut old_prot: u32 = 0;
+    let prot_ok = unsafe {
+        VirtualProtectEx(
+            handle,
+            addr as *const _,
+            1,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_prot,
+        )
+    };
+    if prot_ok == 0 {
+        return Err(format!(
+            "VirtualProtectEx(0x{addr:X}) failed (Win32 error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let new_buf = [byte];
+    let mut written: usize = 0;
+    let write_ok = unsafe {
+        WriteProcessMemory(
+            handle,
+            addr as *mut _,
+            new_buf.as_ptr() as *const _,
+            1,
+            &mut written,
+        )
+    };
+
+    let mut dummy_prot: u32 = 0;
+    unsafe {
+        VirtualProtectEx(handle, addr as *const _, 1, old_prot, &mut dummy_prot);
+        FlushInstructionCache(handle, addr as *const _, 1);
+    }
+
+    if write_ok == 0 || written != 1 {
+        return Err(format!(
+            "WriteProcessMemory(0x{addr:X}) failed (Win32 error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    Ok(orig[0])
+}
+
+pub fn search_process_memory(
+    handle: HANDLE,
+    query: &SearchQuery,
+    sym_cache: &mut SymbolCache,
+    pid: u32,
+    max_hits: usize,
+) -> Vec<MemoryHit> {
+    if handle.is_null() || max_hits == 0 {
+        return Vec::new();
+    }
+
+    let pattern: Vec<Option<u8>> = match query {
+        SearchQuery::Ascii(s) => s.as_bytes().iter().map(|&b| Some(b)).collect(),
+        SearchQuery::Utf16(s) => s
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .map(Some)
+            .collect(),
+        SearchQuery::HexPattern(p) => p.clone(),
+    };
+
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+
+    let mut hits = Vec::new();
+    let mut addr: u64 = 0x10000;
+    let max_addr: u64 = 0x0000_7FFF_FFFF_0000;
+    let mut total_scanned: usize = 0;
+    const MAX_TOTAL_SCAN: usize = 64 * 1024 * 1024;
+    const MAX_REGION_SCAN: usize = 4 * 1024 * 1024;
+
+    while addr < max_addr && total_scanned < MAX_TOTAL_SCAN && hits.len() < max_hits {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let res = unsafe {
+            VirtualQueryEx(
+                handle,
+                addr as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if res == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+
+        let region_base = mbi.BaseAddress as u64;
+        let region_size = mbi.RegionSize;
+        let next_addr = region_base.saturating_add(region_size as u64);
+
+        let readable = mbi.State == MEM_COMMIT
+            && (mbi.Protect & PAGE_NOACCESS) == 0
+            && (mbi.Protect & PAGE_GUARD) == 0;
+
+        if readable {
+            let to_read = region_size
+                .min(MAX_REGION_SCAN)
+                .min(MAX_TOTAL_SCAN.saturating_sub(total_scanned));
+            if to_read >= pattern.len() {
+                let mut buf = vec![0u8; to_read];
+                let n = read_process_memory(handle, region_base, &mut buf);
+                total_scanned += n;
+                if n >= pattern.len() {
+                    let end = n - pattern.len() + 1;
+                    let mut i = 0;
+                    while i < end && hits.len() < max_hits {
+                        let matched = pattern
+                            .iter()
+                            .enumerate()
+                            .all(|(j, opt)| opt.map(|b| buf[i + j] == b).unwrap_or(true));
+                        if matched {
+                            let hit_addr = region_base + i as u64;
+                            let preview_end = (i + 32).min(n);
+                            let preview: String = buf[i..preview_end]
+                                .iter()
+                                .map(|&b| {
+                                    if (0x20..=0x7E).contains(&b) {
+                                        b as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
+                                .collect();
+                            let module = sym_cache.resolve(handle, pid, hit_addr);
+                            hits.push(MemoryHit {
+                                address: hit_addr,
+                                preview,
+                                module,
+                            });
+                            i += pattern.len().max(1);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if next_addr <= addr {
+            break;
+        }
+        addr = next_addr;
+    }
+
+    hits
 }
 
 fn parse_remote_pe_exports(handle: HANDLE, base: u64) -> Vec<(u32, String)> {
@@ -682,5 +958,22 @@ mod tests {
             .expect("ntdll.dll should be loaded");
         let sym = cache.resolve(handle, pid, ntdll.base + 0x1000);
         assert!(sym.is_some());
+
+        let nt_close = cache.resolve_name_to_addr(handle, pid, "ntdll!NtClose");
+        assert!(nt_close.is_some());
+
+        let mods = cache.list_modules(handle, pid);
+        assert!(!mods.is_empty());
+
+        let marker = b"ASSEMVIEW_MEM_SCAN_TEST_MARKER_991";
+        let hits = search_process_memory(
+            handle,
+            &SearchQuery::Ascii("ASSEMVIEW_MEM_SCAN_TEST_MARKER_991".to_string()),
+            &mut cache,
+            pid,
+            8,
+        );
+        let _ = marker[0];
+        assert!(!hits.is_empty());
     }
 }

@@ -1,3 +1,4 @@
+pub mod commands;
 pub mod demo_worker;
 pub mod disasm;
 pub mod engine;
@@ -122,6 +123,10 @@ struct Cli {
     #[arg(long, hide = true)]
     screenshot: Option<String>,
 
+    /// Enable the global SoftICE-style Ctrl+Alt+A pop-up hotkey on startup
+    #[arg(long)]
+    hotkey: bool,
+
     /// Hidden internal flag used when spawning the built-in demo workload
     #[arg(long, hide = true)]
     internal_demo_worker: bool,
@@ -175,6 +180,9 @@ pub fn run_app(is_gui_binary: bool) {
     };
 
     let engine = spawn_engine(initial, syntax, cli.rate);
+    if cli.hotkey {
+        engine.send(EngineCommand::ToggleHotkey(true));
+    }
     if let Some(rec_path) = cli.record {
         engine.send(EngineCommand::StartRecording(Some(rec_path)));
     }
@@ -227,9 +235,19 @@ mod tests {
         assert!(!ph.is_null());
         let _g = win::SafeHandle(ph);
         let mut sym = win::memory::SymbolCache::new();
-        let sample =
-            win::sampler::sample_thread(ph, pid, tids[0], SyntaxMode::Intel, &mut sym, &[])
-                .expect("sample_thread should succeed on owned child");
+        let mem_target = crate::model::MemoryTarget::default();
+        let sample = win::sampler::sample_thread(
+            ph,
+            pid,
+            tids[0],
+            SyntaxMode::Intel,
+            &mut sym,
+            &[],
+            &mem_target,
+            None,
+            None,
+        )
+        .expect("sample_thread should succeed on owned child");
         assert!(sample.regs.rip != 0);
         assert!(!sample.disasm.is_empty());
         assert!(sample.disasm.iter().any(|i| i.is_rip));
@@ -237,7 +255,7 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        let control = win::debugger::StepControl::new(false, 60.0, SyntaxMode::Intel);
+        let control = win::debugger::StepControl::new(false, 60.0, SyntaxMode::Intel, mem_target);
         let ctrl_clone = Arc::clone(&control);
         let frames = Arc::new(Mutex::new(Vec::new()));
         let frames_cb = Arc::clone(&frames);

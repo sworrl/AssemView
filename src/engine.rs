@@ -11,16 +11,21 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
 
+use crate::commands::{help_summary, parse_command, AddrExpr, ParsedCommand};
 use crate::disasm::disassemble_window;
 use crate::model::{
-    CaptureMode, CpuSnapshot, DecodedInsn, EngineCommand, Registers, SharedViewState, StackSlot,
-    SyntaxMode, TraceEntry,
+    CaptureMode, CpuSnapshot, DecodedInsn, EngineCommand, MemoryDump, MemoryTarget, Registers,
+    SharedViewState, StackSlot, SyntaxMode, TraceEntry,
 };
 use crate::recording::{default_recording_path, RecordHeader, RecordedFrame, TraceWriter};
 use crate::win::debugger::{run_debugger_loop, DebugFrame, DebugTarget, StepControl};
 use crate::win::etw::EtwSession;
-use crate::win::memory::{read_process_memory, KernelSymbolCache, SymbolCache};
+use crate::win::hotkey::{GlobalHotkeyHandle, HotkeyTrigger};
+use crate::win::memory::{
+    read_process_memory, search_process_memory, KernelSymbolCache, SymbolCache,
+};
 use crate::win::process::{pick_busiest_thread, ProcessTracker};
+use crate::win::sampler::reg_value_by_name;
 use crate::win::{is_elevated, SafeHandle};
 
 #[derive(Debug, Clone)]
@@ -42,6 +47,7 @@ pub enum InitialTarget {
 pub struct EngineHandle {
     pub state: Arc<Mutex<SharedViewState>>,
     pub tx: Sender<EngineCommand>,
+    pub hotkey_trigger: Arc<HotkeyTrigger>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -73,6 +79,7 @@ enum ActiveBackend {
         sym_cache: SymbolCache,
         prev_thread_ticks: HashMap<u32, u64>,
         prev_stack: Vec<StackSlot>,
+        prev_mem: Option<MemoryDump>,
         last_tid: Option<u32>,
     },
     SingleStep {
@@ -120,15 +127,18 @@ pub fn spawn_engine(initial: InitialTarget, syntax: SyntaxMode, rate_hz: f32) ->
     )));
     let (tx, rx) = mpsc::channel();
     let state_clone = Arc::clone(&state);
+    let hotkey_trigger = HotkeyTrigger::new();
+    let hk_clone = Arc::clone(&hotkey_trigger);
 
     let worker = std::thread::Builder::new()
         .name("assemview-engine".to_string())
-        .spawn(move || engine_loop(state_clone, rx, initial, logical_cores))
+        .spawn(move || engine_loop(state_clone, rx, initial, logical_cores, hk_clone))
         .expect("spawn engine thread");
 
     EngineHandle {
         state,
         tx,
+        hotkey_trigger,
         worker: Some(worker),
     }
 }
@@ -145,16 +155,19 @@ fn engine_loop(
     rx: Receiver<EngineCommand>,
     initial: InitialTarget,
     logical_cores: usize,
+    hotkey_trigger: Arc<HotkeyTrigger>,
 ) {
     let mut tracker = ProcessTracker::new(logical_cores);
     let mut backend = ActiveBackend::Idle;
     let mut demo_child: Option<Child> = None;
+    let mut hotkey_handle: Option<GlobalHotkeyHandle> = None;
     let mut paused = false;
     let mut step_once_live = false;
     let mut seq_counter: u64 = 0;
     let mut sample_window_start = Instant::now();
     let mut sample_window_count = 0u32;
     let recorder: Arc<Mutex<Option<TraceWriter>>> = Arc::new(Mutex::new(None));
+    let mut disasm_override_addr: Option<u64> = None;
 
     // Initial process list
     let procs = tracker.enumerate_processes();
@@ -241,12 +254,205 @@ fn engine_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 EngineCommand::Shutdown => {
+                    if let Some(mut hk) = hotkey_handle.take() {
+                        hk.stop();
+                    }
                     if let Some(mut w) = recorder.lock().unwrap().take() {
                         w.flush();
                     }
                     backend.stop();
                     kill_child(&mut demo_child);
                     return;
+                }
+                EngineCommand::ToggleHotkey(enable) => {
+                    if enable {
+                        if hotkey_handle.is_none() {
+                            match GlobalHotkeyHandle::start(Arc::clone(&hotkey_trigger)) {
+                                Ok(h) => {
+                                    hotkey_handle = Some(h);
+                                    state.lock().unwrap().hotkey_enabled = true;
+                                    push_cmd_log(
+                                        &state,
+                                        "Global pop-up hotkey Ctrl+Alt+A enabled.".to_string(),
+                                    );
+                                }
+                                Err(e) => {
+                                    state.lock().unwrap().hotkey_enabled = false;
+                                    set_error(&state, e);
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(mut hk) = hotkey_handle.take() {
+                            hk.stop();
+                        }
+                        state.lock().unwrap().hotkey_enabled = false;
+                        push_cmd_log(&state, "Global pop-up hotkey disabled.".to_string());
+                    }
+                }
+                EngineCommand::SetMemoryTarget(tgt) => {
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.memory_target = tgt.clone();
+                        st.version += 1;
+                    }
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.memory_target = tgt;
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                    } else if paused {
+                        step_once_live = true;
+                    }
+                }
+                EngineCommand::DisasmAt(opt_addr) => {
+                    disasm_override_addr = opt_addr;
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.snapshot.disasm_override_addr = opt_addr;
+                        st.version += 1;
+                    }
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.disasm_override_addr = opt_addr;
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                    } else if paused {
+                        step_once_live = true;
+                    }
+                }
+                EngineCommand::RunFree => {
+                    paused = false;
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.paused = false;
+                        cs.run_free = true;
+                        control.notify_all();
+                        let mut st = state.lock().unwrap();
+                        st.snapshot.paused = false;
+                        st.snapshot.status_message =
+                            Some("Running free until next breakpoint/watchpoint...".to_string());
+                        st.version += 1;
+                    }
+                }
+                EngineCommand::StepOver => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.paused = true;
+                        cs.run_free = false;
+                        cs.step_over_req = true;
+                        paused = true;
+                        control.notify_all();
+                    } else {
+                        paused = true;
+                        step_once_live = true;
+                    }
+                }
+                EngineCommand::StepOut => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.paused = true;
+                        cs.run_free = false;
+                        cs.step_out_req = true;
+                        paused = true;
+                        control.notify_all();
+                    } else {
+                        push_cmd_log(
+                            &state,
+                            "Step Out requires Single-Step/Debug mode.".to_string(),
+                        );
+                    }
+                }
+                EngineCommand::AddSoftwareBreakpoint { addr, symbol } => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.pending_soft_bps.push((addr, symbol.clone()));
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        let msg = if let Some(s) = symbol {
+                            format!("Queued BPX at 0x{addr:016X} ({s})")
+                        } else {
+                            format!("Queued BPX at 0x{addr:016X}")
+                        };
+                        push_cmd_log(&state, msg);
+                    } else {
+                        push_cmd_log(
+                            &state,
+                            "BPX requires Single-Step/Debug mode (click Step on a process first)."
+                                .to_string(),
+                        );
+                    }
+                }
+                EngineCommand::AddHardwareWatchpoint { addr, mode, size } => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.pending_hw_wps.push((addr, mode, size));
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        push_cmd_log(
+                            &state,
+                            format!("Queued BPM ({} {}B) at 0x{addr:016X}", mode.label(), size),
+                        );
+                    } else {
+                        push_cmd_log(
+                            &state,
+                            "BPM hardware watchpoints require Single-Step/Debug mode.".to_string(),
+                        );
+                    }
+                }
+                EngineCommand::RemoveBreakpoint(id) => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.pending_remove_ids.push(id);
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        push_cmd_log(&state, format!("Removed breakpoint #{id}"));
+                    }
+                }
+                EngineCommand::ClearBreakpoints => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.clear_all_bps = true;
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        push_cmd_log(&state, "Cleared all breakpoints.".to_string());
+                    }
+                }
+                EngineCommand::SetRegister { name, value } => {
+                    if let ActiveBackend::SingleStep { control, .. } = &backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.pending_reg_edits.push((name.clone(), value));
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        push_cmd_log(&state, format!("Set {name} = 0x{value:016X}"));
+                    } else {
+                        push_cmd_log(
+                            &state,
+                            "Editing registers requires Single-Step/Debug mode.".to_string(),
+                        );
+                    }
+                }
+                EngineCommand::RefreshModules => {
+                    refresh_modules_for_backend(&backend, &state);
+                }
+                EngineCommand::LoadModuleExports {
+                    module_name,
+                    filter,
+                } => {
+                    load_exports_for_backend(&backend, &state, &module_name, &filter);
+                }
+                EngineCommand::SearchMemory(query) => {
+                    run_memory_search(&backend, &state, &query);
+                }
+                EngineCommand::RunConsoleCommand(raw) => {
+                    handle_console_command(
+                        &raw,
+                        &mut backend,
+                        &state,
+                        &mut paused,
+                        &mut step_once_live,
+                        &mut disasm_override_addr,
+                    );
                 }
                 EngineCommand::StartRecording(opt_path) => {
                     let (target_proc, target_pid, mode_badge, syntax, cores) = {
@@ -422,7 +628,10 @@ fn engine_loop(
         if (!paused || step_once_live) && last_tick.elapsed() >= interval {
             last_tick = Instant::now();
             step_once_live = false;
-            let syntax = state.lock().unwrap().syntax;
+            let (syntax, mem_target) = {
+                let st = state.lock().unwrap();
+                (st.syntax, st.memory_target.clone())
+            };
 
             match &mut backend {
                 ActiveBackend::LiveSample {
@@ -432,6 +641,7 @@ fn engine_loop(
                     sym_cache,
                     prev_thread_ticks,
                     prev_stack,
+                    prev_mem,
                     last_tid,
                 } => {
                     let tid_opt = pick_busiest_thread(*pid, prev_thread_ticks).or(*last_tid);
@@ -444,9 +654,13 @@ fn engine_loop(
                             syntax,
                             sym_cache,
                             prev_stack,
+                            &mem_target,
+                            prev_mem.as_ref(),
+                            disasm_override_addr,
                         ) {
                             Ok(sample) => {
                                 *prev_stack = sample.stack.clone();
+                                *prev_mem = sample.memory_dump.clone();
                                 sample_window_count += 1;
                                 let sps = update_sps(
                                     &mut sample_window_start,
@@ -471,6 +685,9 @@ fn engine_loop(
                                     sample.branch_arcs,
                                     sample.stack,
                                     sample.current_symbol,
+                                    sample.memory_dump,
+                                    sample.inline_derefs,
+                                    disasm_override_addr,
                                     Vec::new(),
                                     sps,
                                     None,
@@ -593,6 +810,9 @@ fn engine_loop(
                             arcs,
                             Vec::new(),
                             sym,
+                            None,
+                            Vec::new(),
+                            None,
                             core_hits,
                             sps,
                             Some(format!(
@@ -655,6 +875,9 @@ fn publish_snapshot(
     branch_arcs: Vec<crate::model::BranchArc>,
     stack: Vec<StackSlot>,
     current_symbol: Option<String>,
+    memory_dump: Option<MemoryDump>,
+    inline_derefs: Vec<String>,
+    disasm_override_addr: Option<u64>,
     core_hits: Vec<u64>,
     samples_per_sec: f32,
     status_message: Option<String>,
@@ -732,6 +955,9 @@ fn publish_snapshot(
         disasm,
         branch_arcs,
         stack,
+        memory_dump,
+        inline_derefs,
+        disasm_override_addr,
         core_hits,
         samples_per_sec,
         total_samples,
@@ -793,6 +1019,7 @@ fn start_live_sample(
         sym_cache: SymbolCache::new(),
         prev_thread_ticks: HashMap::new(),
         prev_stack: Vec::new(),
+        prev_mem: None,
         last_tid: None,
     };
 }
@@ -932,12 +1159,13 @@ fn spawn_debugger_backend(
     state: &Arc<Mutex<SharedViewState>>,
     recorder: &Arc<Mutex<Option<TraceWriter>>>,
 ) {
-    let (rate_hz, syntax) = {
+    let (rate_hz, syntax, mem_target) = {
         let st = state.lock().unwrap();
-        (st.rate_hz, st.syntax)
+        (st.rate_hz, st.syntax, st.memory_target.clone())
     };
-    let control = StepControl::new(paused, rate_hz, syntax);
+    let control = StepControl::new(paused, rate_hz, syntax, mem_target);
     let ctrl_thread = Arc::clone(&control);
+    let ctrl_for_bps = Arc::clone(&control);
     let state_frames = Arc::clone(state);
     let state_status = Arc::clone(state);
     let rec_frames = Arc::clone(recorder);
@@ -950,13 +1178,16 @@ fn spawn_debugger_backend(
                 target,
                 ctrl_thread,
                 move |frame: DebugFrame| {
-                    let is_paused = state_frames.lock().unwrap().snapshot.paused;
+                    let bps = ctrl_for_bps.state.lock().unwrap().published_bps.clone();
+                    {
+                        state_frames.lock().unwrap().breakpoints = bps;
+                    }
                     publish_snapshot(
                         &state_frames,
                         &rec_frames,
                         &mut seq,
                         frame.mode,
-                        is_paused,
+                        frame.paused,
                         frame.pid,
                         frame.tid,
                         frame.process_name,
@@ -966,6 +1197,9 @@ fn spawn_debugger_backend(
                         frame.branch_arcs,
                         frame.stack,
                         frame.current_symbol,
+                        frame.memory_dump,
+                        frame.inline_derefs,
+                        frame.disasm_override_addr,
                         Vec::new(),
                         rate_hz,
                         frame.status_message,
@@ -989,5 +1223,399 @@ fn kill_child(child_slot: &mut Option<Child>) {
     if let Some(mut child) = child_slot.take() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+fn push_cmd_log(state: &Arc<Mutex<SharedViewState>>, line: String) {
+    let mut st = state.lock().unwrap();
+    if st.command_log.len() >= 40 {
+        st.command_log.pop_front();
+    }
+    st.command_log.push_back(line);
+    st.version += 1;
+}
+
+fn open_readonly_handle_for_backend(
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+) -> Option<(u32, SafeHandle)> {
+    let pid = match backend {
+        ActiveBackend::LiveSample { pid, .. } => *pid,
+        _ => state.lock().unwrap().snapshot.pid,
+    };
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid) };
+    if h.is_null() {
+        None
+    } else {
+        Some((pid, SafeHandle(h)))
+    }
+}
+
+fn refresh_modules_for_backend(backend: &ActiveBackend, state: &Arc<Mutex<SharedViewState>>) {
+    let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+        push_cmd_log(state, "No active process to enumerate modules.".to_string());
+        return;
+    };
+    let mut cache = SymbolCache::new();
+    let mods = cache.list_modules(handle.0, pid);
+    let count = mods.len();
+    let mut st = state.lock().unwrap();
+    st.modules = mods;
+    st.version += 1;
+    drop(st);
+    push_cmd_log(state, format!("Loaded {count} modules for PID {pid}."));
+}
+
+fn load_exports_for_backend(
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+    module_name: &str,
+    filter: &str,
+) {
+    let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+        return;
+    };
+    let mut cache = SymbolCache::new();
+    let exports = cache.list_exports(handle.0, pid, module_name, filter);
+    let count = exports.len();
+    let mut st = state.lock().unwrap();
+    st.selected_module_exports = exports;
+    st.version += 1;
+    drop(st);
+    push_cmd_log(state, format!("Listed {count} exports from {module_name}."));
+}
+
+fn run_memory_search(
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+    query: &crate::model::SearchQuery,
+) {
+    let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+        push_cmd_log(state, "No active process to search memory.".to_string());
+        return;
+    };
+    let mut cache = SymbolCache::new();
+    let hits = search_process_memory(handle.0, query, &mut cache, pid, 200);
+    let count = hits.len();
+    let mut st = state.lock().unwrap();
+    st.search_hits = hits;
+    st.version += 1;
+    drop(st);
+    push_cmd_log(state, format!("Memory search found {count} matches."));
+}
+
+fn resolve_addr_expr(
+    expr: &AddrExpr,
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+) -> Result<(u64, Option<String>), String> {
+    match expr {
+        AddrExpr::Hex(a) => Ok((*a, None)),
+        AddrExpr::Rip => {
+            let rip = state
+                .lock()
+                .unwrap()
+                .snapshot
+                .regs
+                .as_ref()
+                .map(|r| r.rip)
+                .ok_or_else(|| "No RIP register available yet.".to_string())?;
+            Ok((rip, None))
+        }
+        AddrExpr::Register(reg) => {
+            let st = state.lock().unwrap();
+            let regs = st
+                .snapshot
+                .regs
+                .as_ref()
+                .ok_or_else(|| "No registers available yet.".to_string())?;
+            let val =
+                reg_value_by_name(regs, reg).ok_or_else(|| format!("Unknown register '{reg}'"))?;
+            Ok((val, None))
+        }
+        AddrExpr::Symbol(sym) => {
+            let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+                return Err("No active process to resolve symbol.".to_string());
+            };
+            let mut cache = SymbolCache::new();
+            let addr = cache
+                .resolve_name_to_addr(handle.0, pid, sym)
+                .ok_or_else(|| format!("Symbol '{sym}' not found in target modules."))?;
+            Ok((addr, Some(sym.clone())))
+        }
+    }
+}
+
+fn handle_console_command(
+    raw: &str,
+    backend: &mut ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+    paused: &mut bool,
+    step_once_live: &mut bool,
+    disasm_override_addr: &mut Option<u64>,
+) {
+    push_cmd_log(state, format!("> {raw}"));
+    let parsed = match parse_command(raw) {
+        Ok(p) => p,
+        Err(e) => {
+            push_cmd_log(state, e);
+            return;
+        }
+    };
+
+    match parsed {
+        ParsedCommand::Help => push_cmd_log(state, help_summary().to_string()),
+        ParsedCommand::Go => {
+            *paused = false;
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                let mut cs = control.state.lock().unwrap();
+                cs.paused = false;
+                cs.run_free = true;
+                control.notify_all();
+                push_cmd_log(state, "Running free (g).".to_string());
+            } else {
+                state.lock().unwrap().snapshot.paused = false;
+                push_cmd_log(state, "Resumed sampling.".to_string());
+            }
+        }
+        ParsedCommand::StepInto => {
+            *paused = true;
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                let mut cs = control.state.lock().unwrap();
+                cs.paused = true;
+                cs.run_free = false;
+                cs.step_pending += 1;
+                control.notify_all();
+            } else {
+                *step_once_live = true;
+            }
+        }
+        ParsedCommand::StepOver => {
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                *paused = true;
+                let mut cs = control.state.lock().unwrap();
+                cs.paused = true;
+                cs.run_free = false;
+                cs.step_over_req = true;
+                control.notify_all();
+            } else {
+                push_cmd_log(
+                    state,
+                    "Step Over requires Single-Step/Debug mode.".to_string(),
+                );
+            }
+        }
+        ParsedCommand::StepOut => {
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                *paused = true;
+                let mut cs = control.state.lock().unwrap();
+                cs.paused = true;
+                cs.run_free = false;
+                cs.step_out_req = true;
+                control.notify_all();
+            } else {
+                push_cmd_log(
+                    state,
+                    "Step Out requires Single-Step/Debug mode.".to_string(),
+                );
+            }
+        }
+        ParsedCommand::Unassemble(opt_expr) => match opt_expr {
+            None => {
+                *disasm_override_addr = None;
+                state.lock().unwrap().snapshot.disasm_override_addr = None;
+                if let ActiveBackend::SingleStep { control, .. } = backend {
+                    let mut cs = control.state.lock().unwrap();
+                    cs.disasm_override_addr = None;
+                    cs.refresh_view_req = true;
+                    control.notify_all();
+                } else if *paused {
+                    *step_once_live = true;
+                }
+                push_cmd_log(state, "Disassembly centered on live RIP.".to_string());
+            }
+            Some(expr) => match resolve_addr_expr(&expr, backend, state) {
+                Ok((addr, _)) => {
+                    *disasm_override_addr = Some(addr);
+                    state.lock().unwrap().snapshot.disasm_override_addr = Some(addr);
+                    if let ActiveBackend::SingleStep { control, .. } = backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.disasm_override_addr = Some(addr);
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                    } else if *paused {
+                        *step_once_live = true;
+                    }
+                    push_cmd_log(state, format!("Disassembling at 0x{addr:016X}"));
+                }
+                Err(e) => push_cmd_log(state, e),
+            },
+        },
+        ParsedCommand::DumpMemory(expr) => {
+            let tgt = match expr {
+                AddrExpr::Register(r) => MemoryTarget::FollowRegister(r),
+                AddrExpr::Rip => MemoryTarget::FollowRegister("RIP".to_string()),
+                _ => match resolve_addr_expr(&expr, backend, state) {
+                    Ok((addr, _)) => MemoryTarget::FixedAddress(addr),
+                    Err(e) => {
+                        push_cmd_log(state, e);
+                        return;
+                    }
+                },
+            };
+            {
+                let mut st = state.lock().unwrap();
+                st.memory_target = tgt.clone();
+                st.version += 1;
+            }
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                let mut cs = control.state.lock().unwrap();
+                cs.memory_target = tgt.clone();
+                cs.refresh_view_req = true;
+                control.notify_all();
+            } else if *paused {
+                *step_once_live = true;
+            }
+            push_cmd_log(state, format!("Hex dump set to {tgt:?}"));
+        }
+        ParsedCommand::BreakpointExec(expr) => match resolve_addr_expr(&expr, backend, state) {
+            Ok((addr, sym)) => {
+                if let ActiveBackend::SingleStep { control, .. } = backend {
+                    let mut cs = control.state.lock().unwrap();
+                    cs.pending_soft_bps.push((addr, sym.clone()));
+                    cs.refresh_view_req = true;
+                    control.notify_all();
+                    push_cmd_log(
+                        state,
+                        format!(
+                            "BPX armed at 0x{addr:016X}{}",
+                            sym.map(|s| format!(" ({s})")).unwrap_or_default()
+                        ),
+                    );
+                } else {
+                    push_cmd_log(
+                        state,
+                        "BPX requires Single-Step/Debug mode (click Step on a process first)."
+                            .to_string(),
+                    );
+                }
+            }
+            Err(e) => push_cmd_log(state, e),
+        },
+        ParsedCommand::BreakpointMem { target, mode, size } => {
+            match resolve_addr_expr(&target, backend, state) {
+                Ok((addr, _)) => {
+                    if let ActiveBackend::SingleStep { control, .. } = backend {
+                        let mut cs = control.state.lock().unwrap();
+                        cs.pending_hw_wps.push((addr, mode, size));
+                        cs.refresh_view_req = true;
+                        control.notify_all();
+                        push_cmd_log(
+                            state,
+                            format!("BPM ({} {}B) armed at 0x{addr:016X}", mode.label(), size),
+                        );
+                    } else {
+                        push_cmd_log(
+                            state,
+                            "BPM hardware watchpoints require Single-Step/Debug mode.".to_string(),
+                        );
+                    }
+                }
+                Err(e) => push_cmd_log(state, e),
+            }
+        }
+        ParsedCommand::ListBreakpoints => {
+            let bps = state.lock().unwrap().breakpoints.clone();
+            if bps.is_empty() {
+                push_cmd_log(state, "No active breakpoints.".to_string());
+            } else {
+                for b in bps {
+                    let kind_s = match b.kind {
+                        crate::model::BreakpointKind::SoftwareExec => "BPX".to_string(),
+                        crate::model::BreakpointKind::HardwareWatch { mode, size } => {
+                            format!("BPM({} {}B)", mode.label(), size)
+                        }
+                    };
+                    push_cmd_log(
+                        state,
+                        format!(
+                            "#{} {} 0x{:016X} hits={} {}",
+                            b.id,
+                            kind_s,
+                            b.address,
+                            b.hit_count,
+                            b.symbol.as_deref().unwrap_or("")
+                        ),
+                    );
+                }
+            }
+        }
+        ParsedCommand::ClearBreakpoint(opt_id) => {
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                let mut cs = control.state.lock().unwrap();
+                match opt_id {
+                    Some(id) => {
+                        cs.pending_remove_ids.push(id);
+                        push_cmd_log(state, format!("Removed breakpoint #{id}."));
+                    }
+                    None => {
+                        cs.clear_all_bps = true;
+                        push_cmd_log(state, "Cleared all breakpoints.".to_string());
+                    }
+                }
+                cs.refresh_view_req = true;
+                control.notify_all();
+            } else {
+                push_cmd_log(state, "No active debug session.".to_string());
+            }
+        }
+        ParsedCommand::SetRegister { name, value } => {
+            if let ActiveBackend::SingleStep { control, .. } = backend {
+                let mut cs = control.state.lock().unwrap();
+                cs.pending_reg_edits.push((name.clone(), value));
+                cs.refresh_view_req = true;
+                control.notify_all();
+                push_cmd_log(state, format!("Set {name} = 0x{value:016X}"));
+            } else {
+                push_cmd_log(
+                    state,
+                    "Editing registers requires Single-Step/Debug mode.".to_string(),
+                );
+            }
+        }
+        ParsedCommand::Search(q) => run_memory_search(backend, state, &q),
+        ParsedCommand::Modules(filter) => {
+            refresh_modules_for_backend(backend, state);
+            let f_low = filter.to_ascii_lowercase();
+            let mods: Vec<String> = state
+                .lock()
+                .unwrap()
+                .modules
+                .iter()
+                .filter(|m| f_low.is_empty() || m.name.to_ascii_lowercase().contains(&f_low))
+                .take(8)
+                .map(|m| format!("{}@0x{:X}", m.name, m.base))
+                .collect();
+            if !mods.is_empty() {
+                push_cmd_log(state, mods.join("  "));
+            }
+        }
+        ParsedCommand::Exports { module, filter } => {
+            load_exports_for_backend(backend, state, &module, &filter);
+            let exps: Vec<String> = state
+                .lock()
+                .unwrap()
+                .selected_module_exports
+                .iter()
+                .take(6)
+                .map(|e| format!("{}@0x{:X}", e.name, e.address))
+                .collect();
+            if !exps.is_empty() {
+                push_cmd_log(state, exps.join("  "));
+            }
+        }
     }
 }

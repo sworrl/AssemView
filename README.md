@@ -14,8 +14,11 @@ It ships with both a native desktop GUI (`assemview-gui.exe`, zero console windo
 
 ## Features
 
-- **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with an always-visible live Process Explorer, center code canvas, and right register/stack dock. Pass `--tui` for Windows Terminal.
-- **Plain-English translation column:** Every decoded instruction gets a readable explanation next to it (`xor eax, eax` becomes `Zero out EAX`, `sub rsp, 0x28` becomes `Reserve 0x28 (40) bytes on stack`, `jne` explains the exact flags).
+- **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with bordered Process Explorer cards (PID, `x64`/`x86` arch, CPU%, RAM, thread count), center code canvas, and tabbed right telemetry dock (`Stack`, `Hex Dump`, `Modules`, `Search`, `Breaks`). Pass `--tui` for Windows Terminal.
+- **Plain-English translation column:** Every decoded instruction gets a readable explanation next to it (`xor eax, eax` becomes `Zero out EAX`, `sub rsp, 0x28` becomes `Reserve 0x28 (40) bytes on stack`, `jne` explains the exact flags), plus live `Ptr/Str` pointer and string dereferencing in the Inspector bar.
+- **SoftICE-style live debugger and console:** Set `0xCC` execution breakpoints (`bpx`, click disassembly address or `BP` gutter) and `DR0..DR3` hardware watchpoints (`bpm <addr|reg> [w|rw|x] [1|2|4|8]`), step over (`F10` / `p`), step out (`so`), resume (`G` / `g`), edit registers (`r rax=1`), browse arbitrary addresses (`u mod!func`), or run commands in the `SoftICE>` bar (`:` in TUI).
+- **Live Hex Dump, Module Browser, and Memory Search:** Inspect 192 bytes of live memory (`d rsp`, click any register or stack slot) with byte-level change highlighting, list loaded DLLs and PE exports (`mod`, `exp`), and scan committed process memory for ASCII, UTF-16LE, or hex byte patterns with `??` wildcards (`s`).
+- **Global Pop-Up Hotkey (`Ctrl+Alt+A`):** Toggle the system-wide hotkey pill or pass `--hotkey` so `Ctrl+Alt+A` restores AssemView and attaches to the foreground window's process.
 - **Record and replay traces (`.asv`):** Press `R` (or click `Record Trace`) to save live registers, disassembly, and stack snapshots to `.asv` NDJSON files. Load recordings via `Load .asv (O)`, drag-and-drop, `Recent`, or `--open <FILE>`, scrub frame by frame, search instructions/symbols, and export readable `.txt` reports.
 - **Three capture modes:**
   - **Live Process Sample (default, no Admin needed):** Attaches to the busiest accessible process or a target `--pid` / `--process` and samples `RIP`, registers, stack, and surrounding instructions at 0.5 to 60 Hz.
@@ -121,17 +124,23 @@ assemview --system
 | `--rate <HZ>` | `10.0` | Sampling or stepping rate from `0.5` to `60.0` Hz |
 | `--record <PATH>` | none | Start recording frames to a `.asv` trace file immediately |
 | `--open <PATH>` | none | Open a saved `.asv` trace directly in Replay Viewer mode |
+| `--hotkey` | off | Enable the global `Ctrl+Alt+A` pop-up hotkey on startup |
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
 | `Space` | Pause / Resume capture (or Play / Pause in Replay mode) |
-| `N` | Step one instruction (Step mode / Replay) or sample once (Live/ETW) |
+| `N` | Step one instruction (`t` in Step mode / Replay) or sample once |
+| `F10` | Step over next `call` instruction in single-step mode |
+| `G` | Resume free execution until a breakpoint or watchpoint hits |
 | `R` | Start / Stop recording to a `.asv` file |
 | `O` | Open `.asv` recording via native Windows file dialog (GUI) |
 | `Left` / `Right` | Scrub previous / next recorded frame in Replay Viewer |
 | `P` | Toggle Process Explorer (GUI) or open Process Picker (TUI) |
+| `M` | Switch bottom-right pane between Stack and Hex Dump (TUI) |
+| `:` | Open SoftICE command prompt (TUI) |
+| `Ctrl+Alt+A` | Global pop-up hotkey when enabled: focus window and attach foreground app |
 | `L` | Open Launch Program dialog (GUI) |
 | `D` | Launch built-in demo workload in single-step mode |
 | `E` | Toggle All-Cores ETW hardware sampler (Admin) |

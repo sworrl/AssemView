@@ -78,6 +78,9 @@ pub fn run_tui(
         replay_idx: 0,
         replay_playing: false,
         replay_last_step: Instant::now(),
+        show_hex_dump: false,
+        cmd_mode: false,
+        cmd_input: String::new(),
     };
 
     loop {
@@ -91,6 +94,7 @@ pub fn run_tui(
             logical_cores,
             recording_frames,
             is_recording,
+            command_log,
         ) = {
             let st = app.engine.state.lock().unwrap();
             (
@@ -103,6 +107,7 @@ pub fn run_tui(
                 st.logical_cores,
                 st.recording_frames,
                 st.recording_path.is_some(),
+                st.command_log.iter().cloned().collect::<Vec<String>>(),
             )
         };
 
@@ -141,6 +146,7 @@ pub fn run_tui(
                     logical_cores,
                     is_recording,
                     recording_frames,
+                    &command_log,
                     &theme,
                 );
             })
@@ -179,6 +185,9 @@ struct TuiApp {
     replay_idx: usize,
     replay_playing: bool,
     replay_last_step: Instant,
+    show_hex_dump: bool,
+    cmd_mode: bool,
+    cmd_input: String,
 }
 
 impl TuiApp {
@@ -210,8 +219,11 @@ impl TuiApp {
             regs: frame.regs.clone(),
             prev_regs,
             disasm: frame.disasm.clone(),
+            disasm_override_addr: None,
             branch_arcs: frame.branch_arcs.clone(),
             stack: frame.stack.clone(),
+            memory_dump: None,
+            inline_derefs: Vec::new(),
             core_hits: Vec::new(),
             samples_per_sec: 0.0,
             total_samples: rec.frames.len() as u64,
@@ -234,6 +246,30 @@ impl TuiApp {
         rate_hz: f32,
         is_recording: bool,
     ) -> bool {
+        if self.cmd_mode {
+            match code {
+                KeyCode::Esc => {
+                    self.cmd_mode = false;
+                }
+                KeyCode::Backspace => {
+                    self.cmd_input.pop();
+                }
+                KeyCode::Enter => {
+                    let cmd = self.cmd_input.trim().to_string();
+                    if !cmd.is_empty() {
+                        self.engine.send(EngineCommand::RunConsoleCommand(cmd));
+                    }
+                    self.cmd_input.clear();
+                    self.cmd_mode = false;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.cmd_input.push(c);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if self.show_help {
             if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
                 self.show_help = false;
@@ -369,6 +405,13 @@ impl TuiApp {
             KeyCode::Char('c') => {
                 self.engine.send(EngineCommand::ClearStream);
             }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.show_hex_dump = !self.show_hex_dump;
+            }
+            KeyCode::Char(':') => {
+                self.cmd_mode = true;
+                self.cmd_input.clear();
+            }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.engine
                     .send(EngineCommand::SetRateHz((rate_hz + 2.0).min(60.0)));
@@ -404,6 +447,7 @@ impl TuiApp {
         logical_cores: usize,
         is_recording: bool,
         recording_frames: u64,
+        command_log: &[String],
         theme: &Theme,
     ) {
         let size = f.area();
@@ -464,7 +508,11 @@ impl TuiApp {
             .split(right_area);
 
         self.render_registers(f, right_rows[0], snapshot, theme);
-        self.render_stack(f, right_rows[1], snapshot, theme);
+        if self.show_hex_dump {
+            self.render_hex_dump(f, right_rows[1], snapshot, theme);
+        } else {
+            self.render_stack(f, right_rows[1], snapshot, theme);
+        }
 
         let selected_insn = match self.view_tab {
             ViewTab::Disassembly | ViewTab::Replay => snapshot
@@ -476,7 +524,7 @@ impl TuiApp {
                 .or_else(|| snapshot.disasm.iter().find(|i| i.is_rip)),
             ViewTab::Stream => stream.iter().rev().nth(self.selected_row).map(|e| &e.insn),
         };
-        self.render_footer(f, chunks[2], selected_insn, theme);
+        self.render_footer(f, chunks[2], selected_insn, command_log, theme);
 
         if self.show_process_picker {
             self.render_process_popup(f, size, processes, theme);
@@ -948,14 +996,102 @@ impl TuiApp {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
+    fn render_hex_dump(
+        &self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        snapshot: &CpuSnapshot,
+        theme: &Theme,
+    ) {
+        let title = match &snapshot.memory_dump {
+            Some(dump) => format!(" Hex Dump ({}) [M] ", dump.label),
+            None => " Hex Dump [M] ".to_string(),
+        };
+        let block = Block::default()
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(theme.text_primary.to_ratatui())
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border.to_ratatui()))
+            .style(Style::default().bg(theme.panel_bg.to_ratatui()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let Some(dump) = &snapshot.memory_dump else {
+            f.render_widget(
+                Paragraph::new("No hex dump available yet.")
+                    .style(Style::default().fg(theme.text_muted.to_ratatui())),
+                inner,
+            );
+            return;
+        };
+
+        let mut lines = Vec::new();
+        for (row_idx, chunk) in dump
+            .bytes
+            .chunks(16)
+            .take(inner.height as usize)
+            .enumerate()
+        {
+            let addr = dump.base_addr + (row_idx * 16) as u64;
+            let mut spans = vec![Span::styled(
+                format!("{addr:012X} "),
+                Style::default().fg(theme.address.to_ratatui()),
+            )];
+            let mut ascii = String::with_capacity(16);
+            for (i, &b) in chunk.iter().enumerate() {
+                let abs_i = row_idx * 16 + i;
+                let changed = dump.prev_bytes.get(abs_i).map(|&p| p != b).unwrap_or(false);
+                spans.push(Span::styled(
+                    format!("{b:02X} "),
+                    Style::default().fg(if changed {
+                        theme.changed_highlight.to_ratatui()
+                    } else {
+                        theme.text_primary.to_ratatui()
+                    }),
+                ));
+                let ch = if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                };
+                ascii.push(ch);
+            }
+            spans.push(Span::styled(
+                ascii,
+                Style::default().fg(theme.symbol.to_ratatui()),
+            ));
+            lines.push(Line::from(spans));
+        }
+
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn render_footer(
         &self,
         f: &mut ratatui::Frame,
         area: Rect,
         selected: Option<&DecodedInsn>,
+        command_log: &[String],
         theme: &Theme,
     ) {
-        let info_line = if let Some(insn) = selected {
+        let info_line = if let Some(last_cmd) = command_log.last() {
+            Line::from(vec![
+                Span::styled(
+                    "CMD> ",
+                    Style::default()
+                        .fg(theme.symbol.to_ratatui())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    last_cmd.clone(),
+                    Style::default().fg(theme.changed_highlight.to_ratatui()),
+                ),
+            ])
+        } else if let Some(insn) = selected {
             Line::from(vec![
                 Span::styled(
                     format!("0x{:016X} [{}] ", insn.address, insn.category.name()),
@@ -977,10 +1113,25 @@ impl TuiApp {
             ))
         };
 
-        let keys_line = Line::from(Span::styled(
-            "[Space] Pause  [N] Step  [R] Rec  [P] Processes  [D] Demo Step  [E] ETW(Admin)  [V] View  [S] Syntax  [T] Theme  [H] Hex  [X] English  [+/-] Rate  [Q] Quit",
-            Style::default().fg(theme.text_primary.to_ratatui()),
-        ));
+        let keys_line = if self.cmd_mode {
+            Line::from(vec![
+                Span::styled(
+                    ": ",
+                    Style::default()
+                        .fg(theme.changed_highlight.to_ratatui())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}_  (Enter=Run SoftICE cmd, Esc=Cancel)", self.cmd_input),
+                    Style::default().fg(theme.text_primary.to_ratatui()),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                "[Space] Pause  [N] Step  [R] Rec  [P] Procs  [M] Dump  [:] Cmd  [V] View  [S] Syntax  [T] Theme  [+/-] Rate  [Q] Quit",
+                Style::default().fg(theme.text_primary.to_ratatui()),
+            ))
+        };
 
         let footer = Paragraph::new(vec![info_line, keys_line]).block(
             Block::default()

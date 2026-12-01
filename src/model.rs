@@ -333,11 +333,95 @@ pub struct TraceEntry {
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u32,
+    pub parent_pid: u32,
     pub name: String,
     pub threads: u32,
     pub cpu_percent: f32,
+    pub working_set_kb: u64,
+    pub arch: &'static str,
     pub accessible: bool,
     pub excluded_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryTarget {
+    FollowRegister(String),
+    FixedAddress(u64),
+}
+
+impl Default for MemoryTarget {
+    fn default() -> Self {
+        MemoryTarget::FollowRegister("RSP".to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryDump {
+    pub base_addr: u64,
+    pub bytes: Vec<u8>,
+    pub prev_bytes: Vec<u8>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchMode {
+    Execute,
+    Write,
+    ReadWrite,
+}
+
+impl WatchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchMode::Execute => "X",
+            WatchMode::Write => "W",
+            WatchMode::ReadWrite => "RW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakpointKind {
+    SoftwareExec,
+    HardwareWatch { mode: WatchMode, size: u8 },
+}
+
+#[derive(Debug, Clone)]
+pub struct BreakpointInfo {
+    pub id: u32,
+    pub address: u64,
+    pub symbol: Option<String>,
+    pub kind: BreakpointKind,
+    pub enabled: bool,
+    pub hit_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleEntry {
+    pub name: String,
+    pub base: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportEntry {
+    pub name: String,
+    pub address: u64,
+    pub rva: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryHit {
+    pub address: u64,
+    pub preview: String,
+    pub module: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SearchQuery {
+    Ascii(String),
+    Utf16(String),
+    HexPattern(Vec<Option<u8>>),
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +440,9 @@ pub struct CpuSnapshot {
     pub disasm: Vec<DecodedInsn>,
     pub branch_arcs: Vec<BranchArc>,
     pub stack: Vec<StackSlot>,
+    pub memory_dump: Option<MemoryDump>,
+    pub inline_derefs: Vec<String>,
+    pub disasm_override_addr: Option<u64>,
     pub core_hits: Vec<u64>,
     pub samples_per_sec: f32,
     pub total_samples: u64,
@@ -382,6 +469,9 @@ impl Default for CpuSnapshot {
             disasm: Vec::new(),
             branch_arcs: Vec::new(),
             stack: Vec::new(),
+            memory_dump: None,
+            inline_derefs: Vec::new(),
+            disasm_override_addr: None,
             core_hits: Vec::new(),
             samples_per_sec: 0.0,
             total_samples: 0,
@@ -406,12 +496,40 @@ pub enum EngineCommand {
     StartSystemEtw,
     TogglePause,
     StepOnce,
+    RunFree,
+    StepOver,
+    StepOut,
     SetRateHz(f32),
     SetSyntax(SyntaxMode),
     RefreshProcesses,
     ClearStream,
     StartRecording(Option<String>),
     StopRecording,
+    SetMemoryTarget(MemoryTarget),
+    DisasmAt(Option<u64>),
+    AddSoftwareBreakpoint {
+        addr: u64,
+        symbol: Option<String>,
+    },
+    AddHardwareWatchpoint {
+        addr: u64,
+        mode: WatchMode,
+        size: u8,
+    },
+    RemoveBreakpoint(u32),
+    ClearBreakpoints,
+    SetRegister {
+        name: String,
+        value: u64,
+    },
+    RefreshModules,
+    LoadModuleExports {
+        module_name: String,
+        filter: String,
+    },
+    SearchMemory(SearchQuery),
+    RunConsoleCommand(String),
+    ToggleHotkey(bool),
     Shutdown,
 }
 
@@ -426,6 +544,13 @@ pub struct SharedViewState {
     pub recording_path: Option<String>,
     pub recording_frames: u64,
     pub recording_started_ms: Option<u64>,
+    pub memory_target: MemoryTarget,
+    pub breakpoints: Vec<BreakpointInfo>,
+    pub modules: Vec<ModuleEntry>,
+    pub selected_module_exports: Vec<ExportEntry>,
+    pub search_hits: Vec<MemoryHit>,
+    pub command_log: VecDeque<String>,
+    pub hotkey_enabled: bool,
     pub version: u64,
 }
 
@@ -442,6 +567,13 @@ impl SharedViewState {
             recording_path: None,
             recording_frames: 0,
             recording_started_ms: None,
+            memory_target: MemoryTarget::default(),
+            breakpoints: Vec::new(),
+            modules: Vec::new(),
+            selected_module_exports: Vec::new(),
+            search_hits: Vec::new(),
+            command_log: VecDeque::with_capacity(64),
+            hotkey_enabled: false,
             version: 0,
         }
     }

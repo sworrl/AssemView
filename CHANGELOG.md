@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0 (2026-11-30)
+
+SoftICE-inspired debugging workflow additions and Process Explorer upgrade.
+
+- Upgraded Process Explorer cards in the GUI with bordered alternating rows, painted status indicators, `x64`/`x86` architecture tags, working-set RAM usage, thread counts, `PPID` tooltips, proportional CPU bars, and filter counts.
+- Added Live Hex + ASCII Memory Dump (`d <addr|reg>`) with byte-level change highlighting and click-to-dump links from CPU Registers and Stack slots.
+- Added user-mode `0xCC` execution breakpoints (`bpx <addr|mod!func>`, clickable `BP` gutter badges) and hardware debug-register watchpoints (`bpm <addr|reg> [w|rw|x] [1|2|4|8]` on `DR0..DR3`/`DR7`).
+- Added `Step Over (F10)` (`p`), `Step Out` (`so`), `Go (G)` (`g`), live register modification (`r reg=val`), and arbitrary address disassembly (`u <addr|mod!func>` with `Return to RIP`).
+- Added persistent `SoftICE>` command console in the GUI (`:` prompt in TUI) supporting `u`, `d`, `bpx`, `bpm`, `bl`, `bc`, `r`, `g`, `t`, `p`, `so`, `s`, `mod`, `exp`, and `help`.
+- Added loaded module and PE export browser (`Modules` tab) plus committed-memory search (`Search` tab) for ASCII, UTF-16LE, and hex AoB patterns with `??` wildcards.
+- Added `Ptr/Str:` inline pointer and string dereferencing chips in the Inspector bar and a global pop-up hotkey (`Ctrl+Alt+A`, `--hotkey`) that restores AssemView and attaches to the foreground window's process.
+
 ## v0.1.0 (2026-11-30)
 
 Initial public release of AssemView for Windows x86-64.

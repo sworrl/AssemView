@@ -1,5 +1,6 @@
 pub mod debugger;
 pub mod etw;
+pub mod hotkey;
 pub mod memory;
 pub mod process;
 pub mod sampler;

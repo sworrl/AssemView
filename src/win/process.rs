@@ -6,9 +6,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
     PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, GetThreadTimes, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
+    GetProcessTimes, GetThreadTimes, IsWow64Process, OpenProcess, OpenThread,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    THREAD_QUERY_INFORMATION,
 };
 
 use crate::model::ProcessInfo;
@@ -77,16 +79,24 @@ impl ProcessTracker {
                             OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
                         let accessible = !full_handle.is_null();
 
-                        let cpu_ticks = if accessible {
+                        let (cpu_ticks, working_set_kb, arch) = if accessible {
                             let _hg = SafeHandle(full_handle);
-                            read_process_cpu_ticks(full_handle)
+                            (
+                                read_process_cpu_ticks(full_handle),
+                                read_process_working_set_kb(full_handle),
+                                read_process_arch(full_handle),
+                            )
                         } else {
                             let q_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                             if !q_handle.is_null() {
                                 let _hg = SafeHandle(q_handle);
-                                read_process_cpu_ticks(q_handle)
+                                (
+                                    read_process_cpu_ticks(q_handle),
+                                    read_process_working_set_kb(q_handle),
+                                    read_process_arch(q_handle),
+                                )
                             } else {
-                                None
+                                (None, 0, "--")
                             }
                         };
 
@@ -107,9 +117,12 @@ impl ProcessTracker {
 
                         list.push(ProcessInfo {
                             pid,
+                            parent_pid: pe.th32ParentProcessID,
                             name,
                             threads: pe.cntThreads,
                             cpu_percent: cpu_percent.clamp(0.0, 100.0),
+                            working_set_kb,
+                            arch,
                             accessible,
                             excluded_reason,
                         });
@@ -158,6 +171,29 @@ unsafe fn read_process_cpu_ticks(handle: windows_sys::Win32::Foundation::HANDLE)
         Some(filetime_to_u64(k).saturating_add(filetime_to_u64(u)))
     } else {
         None
+    }
+}
+
+unsafe fn read_process_working_set_kb(handle: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) != 0 {
+        (pmc.WorkingSetSize as u64) / 1024
+    } else {
+        0
+    }
+}
+
+unsafe fn read_process_arch(handle: windows_sys::Win32::Foundation::HANDLE) -> &'static str {
+    let mut wow64: i32 = 0;
+    if IsWow64Process(handle, &mut wow64) != 0 {
+        if wow64 != 0 {
+            "x86"
+        } else {
+            "x64"
+        }
+    } else {
+        "--"
     }
 }
 
