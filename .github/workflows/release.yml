@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Assemble release archive
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "dist/assemview-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/assets/icons" | Out-Null
+          Copy-Item "target/release/assemview.exe" "$stage/assemview.exe"
+          Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$stage/"
+          Copy-Item "assets/icons/assemview.ico", "assets/icons/assemview-tui.ico" "$stage/assets/icons/"
+          Copy-Item "scripts/install.ps1", "scripts/uninstall.ps1" "$stage/scripts/"
+          $zip = "dist/assemview-$tag-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  assemview-$tag-windows-x86_64.zip" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

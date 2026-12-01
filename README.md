@@ -1,0 +1,141 @@
+<div align="center">
+  <img src="assets/icons/assemview-128.png" alt="AssemView icon" width="112" height="112" />
+  <h1>AssemView</h1>
+  <p>Live colored x86-64 CPU assembly viewer for Windows, written in Rust.</p>
+</div>
+
+AssemView lets you watch real x86-64 instructions running on your CPU in color, with a plain-English explanation next to every instruction and live registers and stack memory updating beside the code.
+
+It ships as one binary with both a native desktop GUI (`eframe`/`egui`) and a 24-bit TrueColor terminal UI (`ratatui`).
+
+## Features
+
+- **Native GUI and TrueColor TUI:** Run the desktop window by default or pass `--tui` for Windows Terminal.
+- **Plain-English translation column:** Every decoded instruction gets a readable explanation next to it (`xor eax, eax` becomes `Zero out EAX`, `sub rsp, 0x28` becomes `Reserve 0x28 (40) bytes on stack`, `jne` explains the exact flags).
+- **Three capture modes:**
+  - **Live Process Sample (default, no Admin needed):** Attaches to the busiest accessible process or a target `--pid` / `--process` and samples `RIP`, registers, stack, and surrounding instructions at 0.5 to 60 Hz.
+  - **True Single-Step Debug (`--step` or `D` / `L`):** Uses the Win32 debug loop and `EFlags` Trap Flag to step one instruction at a time and watch each register and stack slot change.
+  - **All-Cores ETW Hardware Sampler (`--system` or `E`, requires Admin):** Uses Windows ETW `SampledProfile` across all logical cores and resolves both user-mode exports and kernel driver images (`ntoskrnl.exe`, `.sys` files).
+- **Syntax and color themes:** Switch between Intel, AT&T, and NASM syntax on the fly, and cycle five color themes (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord`, `High Contrast`).
+- **Live register and stack diffs:** General-purpose registers (`RAX`..`R15`, `RIP`), decoded `RFLAGS` badges, collapsible `XMM0..XMM7` lanes, and `[RSP+offset]` stack slots highlight in yellow whenever a value changes.
+
+## Install
+
+### Option 1: Local Windows installer script
+
+Clone the repo and run the installer from PowerShell. It builds `target\release\assemview.exe`, puts it on your PATH, and creates Start Menu and Desktop shortcuts with the custom icons.
+
+```powershell
+git clone https://github.com/sworrl/AssemView.git
+cd AssemView
+.\scripts\install.ps1
+```
+
+If you downloaded a release zip from GitHub Releases, extract it and run:
+
+```powershell
+.\scripts\install.ps1 -SkipBuild
+```
+
+To remove the installed binary and shortcuts later:
+
+```powershell
+.\scripts\uninstall.ps1
+```
+
+### Option 2: Build from source with Cargo
+
+```powershell
+cargo build --release
+.\target\release\assemview.exe
+```
+
+Or install directly into Cargo's bin folder:
+
+```powershell
+cargo install --path .
+```
+
+## Quick Start
+
+```powershell
+# Native desktop GUI (auto-attaches to the busiest accessible process)
+assemview
+
+# 24-bit TrueColor terminal UI
+assemview --tui
+
+# Built-in x86-64 demo workload in instruction-by-instruction single-step mode
+assemview --demo --step
+
+# Watch a specific process by name or PID
+assemview --process notepad.exe
+assemview --pid 1234
+
+# Launch any executable and step through it
+assemview --launch C:\Windows\System32\notepad.exe --step
+
+# All-cores ETW hardware sampler (run from an elevated Administrator shell)
+assemview --system
+```
+
+## Instruction Color Tags
+
+| Tag | Category | What it covers |
+|---|---|---|
+| `FLOW` | Control Flow | Conditional and unconditional jumps (`jmp`, `je`, `jne`, `jg`, `loop`) |
+| `CALL` | Call / Return | Function calls and returns (`call`, `ret`) |
+| `MOVE` | Data Move | Register/memory copies, address math, conditional moves (`mov`, `lea`, `cmov*`, `xor reg, reg`) |
+| `MATH` | Arithmetic | Integer math (`add`, `sub`, `inc`, `dec`, `imul`, `idiv`) |
+| `BITS` | Bitwise / Shift | Bit masks, shifts, rotates, bit counting (`and`, `or`, `xor`, `shl`, `shr`, `popcnt`) |
+| `CMP ` | Compare / Test | Flag-setting checks (`cmp`, `test`, `cmps*`, `scas*`) |
+| `SIMD` | SIMD / Float | SSE/AVX vector and scalar floating-point instructions |
+| `STCK` | Stack | Stack frame operations (`push`, `pop`, `leave`, `enter`) |
+| `SYS ` | System / Trap | Kernel transitions and CPU queries (`syscall`, `cpuid`, `rdtsc`, `int3`) |
+| `NOP ` | Padding / NOP | Alignment padding and CET landing pads (`nop`, `endbr64`) |
+
+## CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--gui` | default | Launch the native desktop GUI |
+| `--tui` | off | Launch the 24-bit TrueColor terminal UI |
+| `--pid <PID>` | auto | Attach to a specific process ID on startup |
+| `--process <NAME>` | auto | Attach to the first accessible process matching `NAME` |
+| `--launch <PATH>` | none | Launch an executable to inspect |
+| `--args <ARGS...>` | none | Arguments passed to `--launch` |
+| `--step` | off | Enable true single-step debug mode |
+| `--demo` | off | Watch the built-in x86-64 demo workload |
+| `--system` | off | Start in Admin all-cores ETW sampling mode |
+| `--syntax <MODE>` | `intel` | `intel`, `att`, or `nasm` |
+| `--theme <THEME>` | `tokyo` | `tokyo`, `catppuccin`, `gruvbox`, `nord`, or `contrast` |
+| `--rate <HZ>` | `10.0` | Sampling or stepping rate from `0.5` to `60.0` Hz |
+
+## Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `Space` | Pause / Resume capture |
+| `N` | Step one instruction (Step mode) or sample once (Live/ETW mode) |
+| `P` | Open Process Picker (`Enter` watches live, `Shift+S` attaches in single-step in TUI) |
+| `L` | Open Launch Program dialog (GUI) |
+| `D` | Launch built-in demo workload in single-step mode |
+| `E` | Toggle All-Cores ETW hardware sampler (Admin) |
+| `V` | Switch between Live Disassembly (around `RIP`) and Execution Stream |
+| `S` | Cycle Intel / AT&T / NASM syntax (TUI; button in GUI) |
+| `T` | Cycle color theme |
+| `H` | Toggle raw machine-code hex bytes column |
+| `X` | Toggle plain-English explanation column |
+| `+` / `-` | Increase or decrease sampling/stepping rate |
+| `?` | Show help overlay (TUI) |
+| `Q` / `Esc` | Quit (TUI) or close modal |
+
+## Documentation
+
+- [Usage Guide](docs/USAGE.md): capture modes, UI panels, safety exclusions, and Windows troubleshooting
+- [Architecture](docs/ARCHITECTURE.md): data pipeline, backwards-sync RIP alignment, PE export parsing, and ETW decoding
+- [Icon Set](docs/ICONS.md): bespoke PNG, ICO, and SVG icon catalog and color palette
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
+- [License (MIT)](LICENSE)

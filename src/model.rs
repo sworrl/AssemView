@@ -1,0 +1,427 @@
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxMode {
+    Intel,
+    Att,
+    Nasm,
+}
+
+impl SyntaxMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyntaxMode::Intel => "Intel",
+            SyntaxMode::Att => "AT&T",
+            SyntaxMode::Nasm => "NASM",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            SyntaxMode::Intel => SyntaxMode::Att,
+            SyntaxMode::Att => SyntaxMode::Nasm,
+            SyntaxMode::Nasm => SyntaxMode::Intel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeId {
+    TokyoNight,
+    CatppuccinMocha,
+    GruvboxDark,
+    Nord,
+    HighContrast,
+}
+
+impl ThemeId {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeId::TokyoNight => "Tokyo Night",
+            ThemeId::CatppuccinMocha => "Catppuccin Mocha",
+            ThemeId::GruvboxDark => "Gruvbox Dark",
+            ThemeId::Nord => "Nord",
+            ThemeId::HighContrast => "High Contrast",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            ThemeId::TokyoNight => ThemeId::CatppuccinMocha,
+            ThemeId::CatppuccinMocha => ThemeId::GruvboxDark,
+            ThemeId::GruvboxDark => ThemeId::Nord,
+            ThemeId::Nord => ThemeId::HighContrast,
+            ThemeId::HighContrast => ThemeId::TokyoNight,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn all() -> &'static [ThemeId] {
+        &[
+            ThemeId::TokyoNight,
+            ThemeId::CatppuccinMocha,
+            ThemeId::GruvboxDark,
+            ThemeId::Nord,
+            ThemeId::HighContrast,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureMode {
+    LiveSample {
+        pid: u32,
+        process_name: String,
+    },
+    SingleStep {
+        pid: u32,
+        process_name: String,
+        launched: bool,
+    },
+    SystemEtw,
+}
+
+impl CaptureMode {
+    #[allow(dead_code)]
+    pub fn badge(&self) -> &'static str {
+        match self {
+            CaptureMode::LiveSample { .. } => "LIVE SAMPLE",
+            CaptureMode::SingleStep { .. } => "SINGLE-STEP",
+            CaptureMode::SystemEtw => "ALL-CORES ETW",
+        }
+    }
+
+    pub fn is_single_step(&self) -> bool {
+        matches!(self, CaptureMode::SingleStep { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTab {
+    Disassembly,
+    Stream,
+}
+
+impl ViewTab {
+    pub fn toggle(self) -> Self {
+        match self {
+            ViewTab::Disassembly => ViewTab::Stream,
+            ViewTab::Stream => ViewTab::Disassembly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsnCategory {
+    ControlFlow,
+    CallRet,
+    DataMove,
+    Arithmetic,
+    Bitwise,
+    Compare,
+    SimdFloat,
+    Stack,
+    System,
+    Nop,
+    Other,
+}
+
+impl InsnCategory {
+    pub fn tag(self) -> &'static str {
+        match self {
+            InsnCategory::ControlFlow => "FLOW",
+            InsnCategory::CallRet => "CALL",
+            InsnCategory::DataMove => "MOVE",
+            InsnCategory::Arithmetic => "MATH",
+            InsnCategory::Bitwise => "BITS",
+            InsnCategory::Compare => "CMP ",
+            InsnCategory::SimdFloat => "SIMD",
+            InsnCategory::Stack => "STCK",
+            InsnCategory::System => "SYS ",
+            InsnCategory::Nop => "NOP ",
+            InsnCategory::Other => "MISC",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            InsnCategory::ControlFlow => "Control Flow",
+            InsnCategory::CallRet => "Call / Return",
+            InsnCategory::DataMove => "Data Move",
+            InsnCategory::Arithmetic => "Arithmetic",
+            InsnCategory::Bitwise => "Bitwise / Shift",
+            InsnCategory::Compare => "Compare / Test",
+            InsnCategory::SimdFloat => "SIMD / Float",
+            InsnCategory::Stack => "Stack",
+            InsnCategory::System => "System / Trap",
+            InsnCategory::Nop => "Padding / NOP",
+            InsnCategory::Other => "Other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Mnemonic(InsnCategory),
+    Register,
+    Number,
+    Punctuation,
+    Decorator,
+    Keyword,
+    Label,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+pub struct StyledToken {
+    pub text: String,
+    pub kind: TokenKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchArc {
+    pub from_idx: usize,
+    pub to_idx: usize,
+    pub lane: usize,
+    pub is_backwards: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedInsn {
+    pub address: u64,
+    pub bytes: Vec<u8>,
+    pub category: InsnCategory,
+    pub category_tag: &'static str,
+    pub tokens: Vec<StyledToken>,
+    #[allow(dead_code)]
+    pub plain_text: String,
+    pub explanation: String,
+    pub symbol: Option<String>,
+    pub is_rip: bool,
+    pub target_addr: Option<u64>,
+    pub regs_read: Vec<String>,
+    pub regs_written: Vec<String>,
+    pub rflags_info: String,
+    pub cpu_features: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registers {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub eflags: u32,
+    pub xmm: [[u64; 2]; 8],
+}
+
+impl Registers {
+    pub fn as_gpr_pairs(&self) -> [(&'static str, u64); 17] {
+        [
+            ("RAX", self.rax),
+            ("RBX", self.rbx),
+            ("RCX", self.rcx),
+            ("RDX", self.rdx),
+            ("RSI", self.rsi),
+            ("RDI", self.rdi),
+            ("RBP", self.rbp),
+            ("RSP", self.rsp),
+            ("R8 ", self.r8),
+            ("R9 ", self.r9),
+            ("R10", self.r10),
+            ("R11", self.r11),
+            ("R12", self.r12),
+            ("R13", self.r13),
+            ("R14", self.r14),
+            ("R15", self.r15),
+            ("RIP", self.rip),
+        ]
+    }
+
+    pub fn cf(&self) -> bool {
+        (self.eflags & (1 << 0)) != 0
+    }
+    pub fn pf(&self) -> bool {
+        (self.eflags & (1 << 2)) != 0
+    }
+    pub fn af(&self) -> bool {
+        (self.eflags & (1 << 4)) != 0
+    }
+    pub fn zf(&self) -> bool {
+        (self.eflags & (1 << 6)) != 0
+    }
+    pub fn sf(&self) -> bool {
+        (self.eflags & (1 << 7)) != 0
+    }
+    #[allow(dead_code)]
+    pub fn tf(&self) -> bool {
+        (self.eflags & (1 << 8)) != 0
+    }
+    pub fn if_flag(&self) -> bool {
+        (self.eflags & (1 << 9)) != 0
+    }
+    pub fn df(&self) -> bool {
+        (self.eflags & (1 << 10)) != 0
+    }
+    pub fn of(&self) -> bool {
+        (self.eflags & (1 << 11)) != 0
+    }
+
+    pub fn flag_badges(&self) -> [(&'static str, bool); 8] {
+        [
+            ("ZF", self.zf()),
+            ("CF", self.cf()),
+            ("SF", self.sf()),
+            ("OF", self.of()),
+            ("PF", self.pf()),
+            ("AF", self.af()),
+            ("DF", self.df()),
+            ("IF", self.if_flag()),
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StackSlot {
+    pub offset: usize,
+    pub address: u64,
+    pub value: u64,
+    pub changed: bool,
+    pub annotation: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraceEntry {
+    pub seq: u64,
+    pub core: Option<u16>,
+    pub pid: u32,
+    pub process_name: String,
+    #[allow(dead_code)]
+    pub tid: u32,
+    #[allow(dead_code)]
+    pub symbol: Option<String>,
+    pub insn: DecodedInsn,
+    pub repeat_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub threads: u32,
+    pub cpu_percent: f32,
+    pub accessible: bool,
+    pub excluded_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuSnapshot {
+    pub mode: CaptureMode,
+    pub paused: bool,
+    #[allow(dead_code)]
+    pub timestamp_ms: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub process_name: String,
+    pub core: Option<u16>,
+    pub current_symbol: Option<String>,
+    pub regs: Option<Registers>,
+    pub prev_regs: Option<Registers>,
+    pub disasm: Vec<DecodedInsn>,
+    pub branch_arcs: Vec<BranchArc>,
+    pub stack: Vec<StackSlot>,
+    pub core_hits: Vec<u64>,
+    pub samples_per_sec: f32,
+    pub total_samples: u64,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+}
+
+impl Default for CpuSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::LiveSample {
+                pid: 0,
+                process_name: "Waiting...".to_string(),
+            },
+            paused: false,
+            timestamp_ms: 0,
+            pid: 0,
+            tid: 0,
+            process_name: "Waiting...".to_string(),
+            core: None,
+            current_symbol: None,
+            regs: None,
+            prev_regs: None,
+            disasm: Vec::new(),
+            branch_arcs: Vec::new(),
+            stack: Vec::new(),
+            core_hits: Vec::new(),
+            samples_per_sec: 0.0,
+            total_samples: 0,
+            status_message: Some("Starting CPU capture...".to_string()),
+            error_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    AttachSample(u32, String),
+    AttachStep(u32, String),
+    LaunchProgram {
+        path: String,
+        args: Vec<String>,
+        single_step: bool,
+    },
+    LaunchDemo {
+        single_step: bool,
+    },
+    StartSystemEtw,
+    TogglePause,
+    StepOnce,
+    SetRateHz(f32),
+    SetSyntax(SyntaxMode),
+    RefreshProcesses,
+    ClearStream,
+    Shutdown,
+}
+
+pub struct SharedViewState {
+    pub snapshot: CpuSnapshot,
+    pub stream: VecDeque<TraceEntry>,
+    pub processes: Vec<ProcessInfo>,
+    pub syntax: SyntaxMode,
+    pub rate_hz: f32,
+    pub is_admin: bool,
+    pub logical_cores: usize,
+    pub version: u64,
+}
+
+impl SharedViewState {
+    pub fn new(syntax: SyntaxMode, rate_hz: f32, is_admin: bool, logical_cores: usize) -> Self {
+        Self {
+            snapshot: CpuSnapshot::default(),
+            stream: VecDeque::with_capacity(2048),
+            processes: Vec::new(),
+            syntax,
+            rate_hz,
+            is_admin,
+            logical_cores,
+            version: 0,
+        }
+    }
+}

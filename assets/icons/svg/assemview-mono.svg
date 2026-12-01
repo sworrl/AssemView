@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect x="26" y="26" width="76" height="76" rx="12" stroke="currentColor" stroke-width="6"/>
+  <g fill="currentColor">
+    <rect x="42" y="10" width="6" height="12" rx="2"/>
+    <rect x="61" y="10" width="6" height="12" rx="2"/>
+    <rect x="80" y="10" width="6" height="12" rx="2"/>
+    <rect x="42" y="106" width="6" height="12" rx="2"/>
+    <rect x="61" y="106" width="6" height="12" rx="2"/>
+    <rect x="80" y="106" width="6" height="12" rx="2"/>
+    <rect x="10" y="42" width="12" height="6" rx="2"/>
+    <rect x="10" y="61" width="12" height="6" rx="2"/>
+    <rect x="10" y="80" width="12" height="6" rx="2"/>
+    <rect x="106" y="42" width="12" height="6" rx="2"/>
+    <rect x="106" y="61" width="12" height="6" rx="2"/>
+    <rect x="106" y="80" width="12" height="6" rx="2"/>
+  </g>
+  <path d="M38 56L46 64L38 72" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="54" y="42" width="34" height="7" rx="3.5" fill="currentColor"/>
+  <rect x="54" y="60.5" width="34" height="7" rx="3.5" fill="currentColor"/>
+  <rect x="54" y="79" width="26" height="7" rx="3.5" fill="currentColor"/>
+</svg>
