@@ -14,9 +14,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXIT_THREAD_DEBUG_EVENT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, OpenProcess, OpenThread, CREATE_NEW_CONSOLE, DEBUG_ONLY_THIS_PROCESS,
-    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, STARTUPINFOW,
-    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SET_CONTEXT,
+    CreateProcessW, OpenProcess, OpenThread, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
+    DEBUG_ONLY_THIS_PROCESS, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    STARTUPINFOW, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SET_CONTEXT,
 };
 
 use crate::model::{CaptureMode, Registers, StackSlot, SyntaxMode};
@@ -117,6 +117,13 @@ pub fn run_debugger_loop<F, E>(
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+            let no_window = args.iter().any(|a| a == "--internal-demo-worker");
+            let flags = if no_window {
+                DEBUG_ONLY_THIS_PROCESS | CREATE_NO_WINDOW
+            } else {
+                DEBUG_ONLY_THIS_PROCESS | CREATE_NEW_CONSOLE
+            };
+
             let ok = unsafe {
                 CreateProcessW(
                     std::ptr::null(),
@@ -124,7 +131,7 @@ pub fn run_debugger_loop<F, E>(
                     std::ptr::null(),
                     std::ptr::null(),
                     0,
-                    DEBUG_ONLY_THIS_PROCESS | CREATE_NEW_CONSOLE,
+                    flags,
                     std::ptr::null(),
                     std::ptr::null(),
                     &si,

@@ -6,7 +6,7 @@
 
 AssemView lets you watch real x86-64 instructions running on your CPU in color, with a plain-English explanation next to every instruction and live registers and stack memory updating beside the code.
 
-It ships as one binary with both a native desktop GUI (`eframe`/`egui`) and a 24-bit TrueColor terminal UI (`ratatui`).
+It ships with both a native desktop GUI (`assemview-gui.exe`, zero console window) and a CLI / 24-bit TrueColor terminal UI (`assemview.exe` with `eframe`/`egui` and `ratatui`).
 
 ## Features
 

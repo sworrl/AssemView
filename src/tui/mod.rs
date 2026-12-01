@@ -286,20 +286,34 @@ impl TuiApp {
             theme,
         );
 
-        let main_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-            .split(chunks[1]);
+        let (code_area, right_area) = if size.width >= 130 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(30),
+                    Constraint::Min(50),
+                    Constraint::Percentage(32),
+                ])
+                .split(chunks[1]);
+            self.render_process_sidebar_tui(f, cols[0], snapshot, processes, theme);
+            (cols[1], cols[2])
+        } else {
+            let main_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+                .split(chunks[1]);
+            (main_cols[0], main_cols[1])
+        };
 
         match self.view_tab {
-            ViewTab::Disassembly => self.render_disasm(f, main_cols[0], snapshot, theme),
-            ViewTab::Stream => self.render_stream(f, main_cols[0], stream, theme),
+            ViewTab::Disassembly => self.render_disasm(f, code_area, snapshot, theme),
+            ViewTab::Stream => self.render_stream(f, code_area, stream, theme),
         }
 
         let right_rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(main_cols[1]);
+            .split(right_area);
 
         self.render_registers(f, right_rows[0], snapshot, theme);
         self.render_stack(f, right_rows[1], snapshot, theme);
@@ -812,6 +826,72 @@ impl TuiApp {
                 .style(Style::default().bg(theme.header_bg.to_ratatui())),
         );
         f.render_widget(footer, area);
+    }
+
+    fn render_process_sidebar_tui(
+        &self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        snapshot: &CpuSnapshot,
+        processes: &[ProcessInfo],
+        theme: &Theme,
+    ) {
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" Processes ({}) [P] ", processes.len()),
+                Style::default()
+                    .fg(theme.text_primary.to_ratatui())
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border.to_ratatui()))
+            .style(Style::default().bg(theme.panel_bg.to_ratatui()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let max_rows = inner.height as usize;
+        let items: Vec<ListItem> = processes
+            .iter()
+            .take(max_rows)
+            .map(|p| {
+                let is_cur = p.pid == snapshot.pid && snapshot.pid != 0;
+                let can_attach = p.accessible && p.excluded_reason.is_none();
+                let marker = if is_cur { ">" } else { " " };
+                let bg = if is_cur {
+                    theme.rip_row_bg.to_ratatui()
+                } else {
+                    theme.panel_bg.to_ratatui()
+                };
+                let fg = if is_cur {
+                    theme.changed_highlight
+                } else if can_attach {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                };
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{:<13}", trunc(&p.name, 13)),
+                        Style::default().fg(fg.to_ratatui()),
+                    ),
+                    Span::styled(
+                        format!(" {:>5}", p.pid),
+                        Style::default().fg(theme.address.to_ratatui()),
+                    ),
+                    Span::styled(
+                        format!(" {:>4.1}%", p.cpu_percent),
+                        Style::default().fg(if p.cpu_percent >= 1.0 {
+                            theme.changed_highlight.to_ratatui()
+                        } else {
+                            theme.text_muted.to_ratatui()
+                        }),
+                    ),
+                ]);
+                ListItem::new(line).style(Style::default().bg(bg))
+            })
+            .collect();
+
+        f.render_widget(List::new(items), inner);
     }
 
     fn render_process_popup(

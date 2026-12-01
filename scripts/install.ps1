@@ -7,14 +7,15 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 
-# Find source binary (either adjacent to repo root in a release zip, or built in target\release)
-$zipExe = Join-Path $repoRoot "assemview.exe"
-$cargoExe = Join-Path $repoRoot "target\release\assemview.exe"
+$zipCliExe = Join-Path $repoRoot "assemview.exe"
+$zipGuiExe = Join-Path $repoRoot "assemview-gui.exe"
+$cargoCliExe = Join-Path $repoRoot "target\release\assemview.exe"
+$cargoGuiExe = Join-Path $repoRoot "target\release\assemview-gui.exe"
 
 if (-not $SkipBuild) {
     Push-Location $repoRoot
     try {
-        Write-Host "Building AssemView release binary..."
+        Write-Host "Building AssemView release binaries..."
         cargo build --release
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
@@ -24,19 +25,24 @@ if (-not $SkipBuild) {
     }
 }
 
-$sourceExe = if (Test-Path $cargoExe) { $cargoExe } elseif (Test-Path $zipExe) { $zipExe } else {
-    throw "Could not find assemview.exe at '$cargoExe' or '$zipExe'. Run without -SkipBuild."
+$sourceCli = if (Test-Path $cargoCliExe) { $cargoCliExe } elseif (Test-Path $zipCliExe) { $zipCliExe } else {
+    throw "Could not find assemview.exe at '$cargoCliExe' or '$zipCliExe'. Run without -SkipBuild."
+}
+$sourceGui = if (Test-Path $cargoGuiExe) { $cargoGuiExe } elseif (Test-Path $zipGuiExe) { $zipGuiExe } else {
+    $sourceCli
 }
 
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\AssemView"
 $iconsDir = Join-Path $repoRoot "assets\icons"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
-$installedExe = Join-Path $installDir "assemview.exe"
+$installedCli = Join-Path $installDir "assemview.exe"
+$installedGui = Join-Path $installDir "assemview-gui.exe"
 $installedIcon = Join-Path $installDir "assemview.ico"
 $installedTuiIcon = Join-Path $installDir "assemview-tui.ico"
 
-Copy-Item -Force $sourceExe $installedExe
+Copy-Item -Force $sourceCli $installedCli
+Copy-Item -Force $sourceGui $installedGui
 if (Test-Path (Join-Path $iconsDir "assemview.ico")) {
     Copy-Item -Force (Join-Path $iconsDir "assemview.ico") $installedIcon
 }
@@ -44,11 +50,12 @@ if (Test-Path (Join-Path $iconsDir "assemview-tui.ico")) {
     Copy-Item -Force (Join-Path $iconsDir "assemview-tui.ico") $installedTuiIcon
 }
 
-# Expose `assemview` on PATH via ~/.cargo/bin if present, plus user PATH fallback
+# Expose `assemview` and `assemview-gui` on PATH via ~/.cargo/bin if present, plus user PATH fallback
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if (Test-Path $cargoBin) {
-    Copy-Item -Force $sourceExe (Join-Path $cargoBin "assemview.exe")
-    Write-Host "Installed CLI copy to $cargoBin\assemview.exe"
+    Copy-Item -Force $sourceCli (Join-Path $cargoBin "assemview.exe")
+    Copy-Item -Force $sourceGui (Join-Path $cargoBin "assemview-gui.exe")
+    Write-Host "Installed CLI/GUI copies to $cargoBin"
 } else {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = ($userPath -split ";") | Where-Object { $_ -ne "" }
@@ -59,7 +66,7 @@ if (Test-Path $cargoBin) {
     }
 }
 
-# Create Start Menu and Desktop shortcuts
+# Create Start Menu and Desktop shortcuts (GUI shortcuts target assemview-gui.exe with zero console window)
 $wsh = New-Object -ComObject WScript.Shell
 $startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "AssemView"
 New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
@@ -87,21 +94,21 @@ function New-Shortcut {
 
 New-Shortcut `
     -LinkPath (Join-Path $startMenuDir "AssemView.lnk") `
-    -TargetPath $installedExe `
+    -TargetPath $installedGui `
     -Arguments "" `
     -IconPath $installedIcon `
     -Description "AssemView - Live CPU Assembly Viewer"
 
 New-Shortcut `
     -LinkPath (Join-Path $startMenuDir "AssemView (Terminal).lnk") `
-    -TargetPath $installedExe `
+    -TargetPath $installedCli `
     -Arguments "--tui" `
     -IconPath $installedTuiIcon `
     -Description "AssemView Terminal UI"
 
 New-Shortcut `
     -LinkPath (Join-Path $startMenuDir "AssemView (Demo Single-Step).lnk") `
-    -TargetPath $installedExe `
+    -TargetPath $installedGui `
     -Arguments "--demo --step" `
     -IconPath $installedIcon `
     -Description "AssemView Single-Step Demo"
@@ -110,7 +117,7 @@ $desktopDir = [Environment]::GetFolderPath("Desktop")
 if (Test-Path $desktopDir) {
     New-Shortcut `
         -LinkPath (Join-Path $desktopDir "AssemView.lnk") `
-        -TargetPath $installedExe `
+        -TargetPath $installedGui `
         -Arguments "" `
         -IconPath $installedIcon `
         -Description "AssemView - Live CPU Assembly Viewer"

@@ -34,6 +34,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
           New-Item -ItemType Directory -Force -Path "$stage/assets/icons" | Out-Null
           Copy-Item "target/release/assemview.exe" "$stage/assemview.exe"
+          Copy-Item "target/release/assemview-gui.exe" "$stage/assemview-gui.exe"
           Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$stage/"
           Copy-Item "assets/icons/assemview.ico", "assets/icons/assemview-tui.ico" "$stage/assets/icons/"
           Copy-Item "scripts/install.ps1", "scripts/uninstall.ps1" "$stage/scripts/"

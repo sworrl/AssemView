@@ -15,6 +15,7 @@ use windows_sys::Win32::Security::{
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -43,6 +44,18 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 pub fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
+}
+
+/// If Windows spawned a dedicated console just for this process (e.g. Explorer double-click on the CLI exe),
+/// free it before opening the GUI window so no blank black terminal sits over the UI.
+pub fn detach_if_standalone_console() {
+    unsafe {
+        let mut pids = [0u32; 4];
+        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        if count == 1 {
+            FreeConsole();
+        }
+    }
 }
 
 pub fn is_elevated() -> bool {

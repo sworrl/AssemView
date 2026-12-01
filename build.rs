@@ -29,7 +29,7 @@ fn main() {
                 .status()
             {
                 if status.success() {
-                    println!("cargo:rustc-link-arg={}", obj_path.display());
+                    println!("cargo:rustc-link-arg-bins={}", obj_path.display());
                     return;
                 }
             }
@@ -46,7 +46,7 @@ fn main() {
                 .status()
             {
                 if status.success() {
-                    println!("cargo:rustc-link-arg={}", res_path.display());
+                    println!("cargo:rustc-link-arg-bins={}", res_path.display());
                     return;
                 }
             }

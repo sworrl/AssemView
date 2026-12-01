@@ -29,8 +29,8 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 pub fn run_gui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AssemView - Live CPU Assembly Viewer")
-        .with_inner_size([1440.0, 880.0])
-        .with_min_inner_size([1024.0, 640.0]);
+        .with_inner_size([1520.0, 900.0])
+        .with_min_inner_size([1100.0, 640.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -59,7 +59,8 @@ struct AssemGuiApp {
     show_english: bool,
     show_xmm: bool,
     selected_addr: Option<u64>,
-    show_process_modal: bool,
+    show_process_sidebar: bool,
+    only_ready_procs: bool,
     show_launch_modal: bool,
     proc_filter: String,
     launch_path: String,
@@ -79,7 +80,8 @@ impl AssemGuiApp {
             show_english: true,
             show_xmm: false,
             selected_addr: None,
-            show_process_modal: false,
+            show_process_sidebar: true,
+            only_ready_procs: false,
             show_launch_modal: false,
             proc_filter: String::new(),
             launch_path: String::from("C:\\Windows\\System32\\notepad.exe"),
@@ -101,8 +103,8 @@ impl AssemGuiApp {
                 self.engine.send(EngineCommand::StepOnce);
             }
             if i.key_pressed(Key::P) {
-                self.show_process_modal = !self.show_process_modal;
-                if self.show_process_modal {
+                self.show_process_sidebar = !self.show_process_sidebar;
+                if self.show_process_sidebar {
                     self.engine.send(EngineCommand::RefreshProcesses);
                 }
             }
@@ -130,7 +132,6 @@ impl AssemGuiApp {
                 apply_egui_theme(ctx, &Theme::for_id(self.theme_id));
             }
             if i.key_pressed(Key::Escape) {
-                self.show_process_modal = false;
                 self.show_launch_modal = false;
             }
         });
@@ -253,9 +254,18 @@ impl eframe::App for AssemGuiApp {
                         self.engine.send(EngineCommand::StepOnce);
                     }
 
-                    if ui.button("Processes (P)").clicked() {
-                        self.show_process_modal = true;
-                        self.engine.send(EngineCommand::RefreshProcesses);
+                    let proc_btn = egui::Button::new(RichText::new("Processes (P)").color(
+                        if self.show_process_sidebar {
+                            theme.symbol.to_egui()
+                        } else {
+                            theme.text_primary.to_egui()
+                        },
+                    ));
+                    if ui.add(proc_btn).clicked() {
+                        self.show_process_sidebar = !self.show_process_sidebar;
+                        if self.show_process_sidebar {
+                            self.engine.send(EngineCommand::RefreshProcesses);
+                        }
                     }
 
                     if ui.button("Launch .exe (L)").clicked() {
@@ -347,6 +357,23 @@ impl eframe::App for AssemGuiApp {
                 }
             });
 
+        // Left side pane: Live Process List
+        if self.show_process_sidebar {
+            egui::SidePanel::left("process_sidebar_panel")
+                .default_width(275.0)
+                .min_width(210.0)
+                .max_width(420.0)
+                .frame(
+                    Frame::new()
+                        .fill(theme.panel_bg.to_egui())
+                        .inner_margin(Margin::same(8))
+                        .stroke(Stroke::new(1.0_f32, theme.border.to_egui())),
+                )
+                .show(ctx, |ui| {
+                    self.render_process_sidebar(ui, &snapshot, &processes, is_admin, &theme);
+                });
+        }
+
         // Right side pane: Registers + Live Stack
         egui::SidePanel::right("registers_stack_panel")
             .default_width(450.0)
@@ -426,9 +453,6 @@ impl eframe::App for AssemGuiApp {
                 }
             });
 
-        if self.show_process_modal {
-            self.render_process_modal(ctx, &processes, &theme);
-        }
         if self.show_launch_modal {
             self.render_launch_modal(ctx, &theme);
         }
@@ -521,7 +545,7 @@ impl AssemGuiApp {
             return;
         }
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("disasm_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -561,7 +585,7 @@ impl AssemGuiApp {
                                 );
 
                                 if self.show_hex {
-                                    let hex_str = format_hex_padded(&insn.bytes, 20);
+                                    let hex_str = format_hex_padded(&insn.bytes, 17);
                                     ui.label(
                                         RichText::new(hex_str)
                                             .monospace()
@@ -584,7 +608,7 @@ impl AssemGuiApp {
                                         );
                                     });
 
-                                let asm_job = build_asm_layout_job(insn, theme, 36);
+                                let asm_job = build_asm_layout_job(insn, theme, 28);
                                 ui.label(asm_job);
 
                                 if self.show_english {
@@ -616,7 +640,7 @@ impl AssemGuiApp {
             return;
         }
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("stream_scroll")
             .stick_to_bottom(true)
             .auto_shrink([false, false])
@@ -668,7 +692,7 @@ impl AssemGuiApp {
                                         );
                                     });
 
-                                let asm_job = build_asm_layout_job(&entry.insn, theme, 34);
+                                let asm_job = build_asm_layout_job(&entry.insn, theme, 28);
                                 ui.label(asm_job);
 
                                 if entry.repeat_count > 1 {
@@ -819,7 +843,7 @@ impl AssemGuiApp {
             return;
         }
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("stack_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -915,116 +939,155 @@ impl AssemGuiApp {
         });
     }
 
-    fn render_process_modal(
+    fn render_process_sidebar(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        snapshot: &CpuSnapshot,
         processes: &[crate::model::ProcessInfo],
+        is_admin: bool,
         theme: &Theme,
     ) {
-        let mut open = self.show_process_modal;
-        egui::Window::new("Select Target Process")
-            .open(&mut open)
-            .default_size([720.0, 500.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Filter:");
-                    ui.text_edit_singleline(&mut self.proc_filter);
-                    if ui.button("Refresh").clicked() {
-                        self.engine.send(EngineCommand::RefreshProcesses);
-                    }
-                });
-                ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Processes ({})", processes.len()))
+                    .strong()
+                    .color(theme.text_primary.to_egui()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Refresh").clicked() {
+                    self.engine.send(EngineCommand::RefreshProcesses);
+                }
+            });
+        });
 
-                let q = self.proc_filter.to_ascii_lowercase();
-                egui::ScrollArea::vertical()
-                    .max_height(400.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("proc_table")
-                            .striped(true)
-                            .num_columns(6)
-                            .spacing([10.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.strong("Process");
-                                ui.strong("PID");
-                                ui.strong("CPU %");
-                                ui.strong("Threads");
-                                ui.strong("Status");
-                                ui.strong("Actions");
-                                ui.end_row();
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.proc_filter)
+                .desired_width(f32::INFINITY)
+                .hint_text("Filter name or PID..."),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.only_ready_procs, "Ready only");
+            if !is_admin {
+                ui.label(
+                    RichText::new("(Admin unlocks more)")
+                        .small()
+                        .color(theme.text_muted.to_egui()),
+                );
+            }
+        });
+        ui.separator();
 
-                                for p in processes.iter().filter(|p| {
-                                    q.is_empty()
-                                        || p.name.to_ascii_lowercase().contains(&q)
-                                        || p.pid.to_string().contains(&q)
-                                }) {
-                                    ui.label(
-                                        RichText::new(&p.name)
+        let q = self.proc_filter.to_ascii_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("proc_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for p in processes.iter().filter(|p| {
+                    let matches_q = q.is_empty()
+                        || p.name.to_ascii_lowercase().contains(&q)
+                        || p.pid.to_string().contains(&q);
+                    let matches_ready =
+                        !self.only_ready_procs || (p.accessible && p.excluded_reason.is_none());
+                    matches_q && matches_ready
+                }) {
+                    let is_current = p.pid == snapshot.pid && snapshot.pid != 0;
+                    let can_attach = p.accessible && p.excluded_reason.is_none();
+                    let row_bg = if is_current {
+                        theme.rip_row_bg.to_egui()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+
+                    Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(3.0)
+                        .inner_margin(Margin::symmetric(5, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let marker = if is_current { "=>" } else { "  " };
+                                let name_col = if is_current {
+                                    theme.changed_highlight.to_egui()
+                                } else if can_attach {
+                                    theme.text_primary.to_egui()
+                                } else {
+                                    theme.text_muted.to_egui()
+                                };
+
+                                let label_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{marker} {}",
+                                                truncate_str(&p.name, 16)
+                                            ))
                                             .monospace()
-                                            .color(theme.text_primary.to_egui()),
-                                    );
-                                    ui.label(RichText::new(p.pid.to_string()).monospace());
+                                            .color(name_col),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(if let Some(reason) = p.excluded_reason {
+                                        format!("{} (PID {}): {}", p.name, p.pid, reason)
+                                    } else if p.accessible {
+                                        format!(
+                                            "{} (PID {} | {} threads) - Click to watch live",
+                                            p.name, p.pid, p.threads
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} (PID {}): Access Denied (needs Admin or protected PPL)",
+                                            p.name, p.pid
+                                        )
+                                    });
+
+                                if can_attach && label_resp.clicked() {
+                                    self.engine
+                                        .send(EngineCommand::AttachSample(p.pid, p.name.clone()));
+                                }
+
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if can_attach {
+                                        if ui.small_button("Step").clicked() {
+                                            self.engine.send(EngineCommand::AttachStep(
+                                                p.pid,
+                                                p.name.clone(),
+                                            ));
+                                        }
+                                    } else {
+                                        let tag = if p.excluded_reason.is_some() {
+                                            "Sys"
+                                        } else {
+                                            "Lock"
+                                        };
+                                        ui.label(
+                                            RichText::new(tag)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.text_muted.to_egui()),
+                                        );
+                                    }
+
                                     ui.label(
-                                        RichText::new(format!("{:.1}%", p.cpu_percent))
+                                        RichText::new(format!("{:>4.1}%", p.cpu_percent))
                                             .monospace()
-                                            .color(if p.cpu_percent > 1.0 {
+                                            .small()
+                                            .color(if p.cpu_percent >= 1.0 {
                                                 theme.changed_highlight.to_egui()
                                             } else {
                                                 theme.text_muted.to_egui()
                                             }),
                                     );
-                                    ui.label(RichText::new(p.threads.to_string()).monospace());
-
-                                    let status_txt = if let Some(reason) = p.excluded_reason {
-                                        reason
-                                    } else if p.accessible {
-                                        "Ready"
-                                    } else {
-                                        "Access Denied (Needs Admin)"
-                                    };
-                                    ui.label(RichText::new(status_txt).small().color(
-                                        if p.accessible && p.excluded_reason.is_none() {
-                                            theme.flag_on.to_egui()
-                                        } else {
-                                            theme.text_muted.to_egui()
-                                        },
-                                    ));
-
-                                    ui.horizontal(|ui| {
-                                        let can_attach =
-                                            p.accessible && p.excluded_reason.is_none();
-                                        if ui
-                                            .add_enabled(
-                                                can_attach,
-                                                egui::Button::new("Watch Live"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.engine.send(EngineCommand::AttachSample(
-                                                p.pid,
-                                                p.name.clone(),
-                                            ));
-                                            self.show_process_modal = false;
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                can_attach,
-                                                egui::Button::new("Attach & Step"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.engine.send(EngineCommand::AttachStep(
-                                                p.pid,
-                                                p.name.clone(),
-                                            ));
-                                            self.show_process_modal = false;
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
+                                    ui.label(
+                                        RichText::new(format!("{:>5}", p.pid))
+                                            .monospace()
+                                            .small()
+                                            .color(theme.address.to_egui()),
+                                    );
+                                });
                             });
-                    });
+                        });
+                }
             });
-        self.show_process_modal = open;
     }
 
     fn render_launch_modal(&mut self, ctx: &egui::Context, _theme: &Theme) {

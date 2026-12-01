@@ -1,7 +1,8 @@
 $ErrorActionPreference = "Stop"
 
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\AssemView"
-$cargoBinExe = Join-Path $env:USERPROFILE ".cargo\bin\assemview.exe"
+$cargoBinCli = Join-Path $env:USERPROFILE ".cargo\bin\assemview.exe"
+$cargoBinGui = Join-Path $env:USERPROFILE ".cargo\bin\assemview-gui.exe"
 $startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "AssemView"
 $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "AssemView.lnk"
 
@@ -10,9 +11,14 @@ if (Test-Path $installDir) {
     Write-Host "Removed $installDir"
 }
 
-if (Test-Path $cargoBinExe) {
-    Remove-Item -Force $cargoBinExe
-    Write-Host "Removed $cargoBinExe"
+if (Test-Path $cargoBinCli) {
+    Remove-Item -Force $cargoBinCli
+    Write-Host "Removed $cargoBinCli"
+}
+
+if (Test-Path $cargoBinGui) {
+    Remove-Item -Force $cargoBinGui
+    Write-Host "Removed $cargoBinGui"
 }
 
 if (Test-Path $startMenuDir) {

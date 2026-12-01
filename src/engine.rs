@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -7,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
 
 use crate::disasm::disassemble_window;
@@ -222,6 +223,7 @@ fn engine_loop(
     }
 
     let mut last_tick = Instant::now();
+    let mut last_proc_refresh = Instant::now();
 
     loop {
         // Drain pending commands
@@ -534,6 +536,14 @@ fn engine_loop(
             }
         }
 
+        if last_proc_refresh.elapsed() >= Duration::from_millis(2500) {
+            last_proc_refresh = Instant::now();
+            let list = tracker.enumerate_processes();
+            let mut st = state.lock().unwrap();
+            st.processes = list;
+            st.version += 1;
+        }
+
         std::thread::sleep(Duration::from_millis(8));
     }
 }
@@ -721,7 +731,12 @@ fn start_launch(
             state,
         );
     } else {
-        match Command::new(&path).args(&args).spawn() {
+        let mut cmd = Command::new(&path);
+        cmd.args(&args);
+        if args.iter().any(|a| a == "--internal-demo-worker") {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
                 let pname = std::path::Path::new(&path)
