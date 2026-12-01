@@ -12,6 +12,14 @@ It ships with both a native desktop GUI (`assemview-gui.exe`, zero console windo
   <img src="assets/screenshots/assemview-gui.png" alt="AssemView Corset Obsidian live CPU assembly viewer" width="960" />
 </div>
 
+## Full-Stack Freeze Snapshot (OSI L1-L7) & Virtual Memory Map
+
+Click `Snap All (L1-L7)` (or run `snap` in the `SoftICE>` bar) to suspend every thread in the target process (`SuspendThread`), capture registers and disassembly across all threads (L1), query virtual memory regions and loaded DLLs (L2), list TCP/UDP sockets (L3-L4), inspect OS handles, GDI/USER objects, and TLS/render stacks (L5-L6), and walk visible HWND trees plus `PrintWindow` UI surfaces (L7) into a single `.asvsnap.json` file. Open the `MemMap` tab (`map`) to filter `COMMIT`/`RESERVE`, `RX`, `RW`, and `RWX` regions or dump any region to `.bin` plus `.bin.json`.
+
+<div align="center">
+  <img src="assets/screenshots/assemview-fullstack-osi.png" alt="AssemView Full-Stack L1-L7 OSI Snapshot and Virtual Memory Map" width="960" />
+</div>
+
 ## Features
 
 - **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with bordered Process Explorer cards (PID, `x64`/`x86` arch, CPU%, RAM, thread count), center code canvas, and tabbed right telemetry dock (`Stack`, `Hex Dump`, `MemMap`, `Modules`, `Search`, `Breaks`). Pass `--tui` for Windows Terminal.
@@ -92,6 +100,26 @@ assemview --launch C:\Windows\System32\notepad.exe --step
 
 # All-cores ETW hardware sampler (run from an elevated Administrator shell)
 assemview --system
+
+# Headless capture engine exposing only the local HTTP/JSON + NDJSON API
+assemview --pid 1234 --headless --api-port 17890
+```
+
+## Local Internal API
+
+Every GUI, TUI, and `--headless` session binds a local HTTP/1.1 API on `127.0.0.1:17890` (`--api-port` to change, `--no-api` to disable). External scripts can read live registers, memory regions, and frozen L1-L7 snapshots or subscribe to real-time NDJSON frames. See [docs/API.md](docs/API.md) for all endpoints.
+
+```powershell
+# Health, memory map, live memory read, and atomic L1-L7 snapshot capture
+Invoke-RestMethod http://127.0.0.1:17890/api/v1/health
+Invoke-RestMethod http://127.0.0.1:17890/api/v1/memory/map | Select-Object -First 10 base, size, protect, module
+Invoke-RestMethod "http://127.0.0.1:17890/api/v1/memory/read?addr=0x7FF600001000&len=64"
+Invoke-RestMethod -Method Post http://127.0.0.1:17890/api/v1/snapshot/capture
+```
+
+```bash
+# Subscribe to real-time instruction snapshots as NDJSON
+curl -N http://127.0.0.1:17890/api/v1/stream
 ```
 
 ## Instruction Color Tags

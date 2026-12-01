@@ -47,6 +47,7 @@ pub fn run_gui(
     initial_theme: ThemeId,
     initial_recording: Option<LoadedRecording>,
     screenshot_out: Option<std::path::PathBuf>,
+    screenshot_fullstack: bool,
 ) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AssemView - Live CPU Assembly Viewer")
@@ -67,8 +68,14 @@ pub fn run_gui(
         "AssemView",
         options,
         Box::new(move |cc| {
-            let app =
-                AssemGuiApp::new(cc, engine, initial_theme, initial_recording, screenshot_out);
+            let app = AssemGuiApp::new(
+                cc,
+                engine,
+                initial_theme,
+                initial_recording,
+                screenshot_out,
+                screenshot_fullstack,
+            );
             Ok(Box::new(app))
         }),
     )
@@ -135,6 +142,8 @@ struct AssemGuiApp {
     recent_files: Vec<std::path::PathBuf>,
     screenshot_out: Option<std::path::PathBuf>,
     screenshot_requested: bool,
+    screenshot_fullstack: bool,
+    fullstack_capture_sent: bool,
     started_at: Instant,
 }
 
@@ -145,13 +154,21 @@ impl AssemGuiApp {
         theme_id: ThemeId,
         initial_recording: Option<LoadedRecording>,
         screenshot_out: Option<std::path::PathBuf>,
+        screenshot_fullstack: bool,
     ) -> Self {
         apply_egui_theme(&cc.egui_ctx, &Theme::for_id(theme_id));
         let brand_tex = load_brand_texture(&cc.egui_ctx);
         let initial_tab = if initial_recording.is_some() {
             ViewTab::Replay
+        } else if screenshot_fullstack {
+            ViewTab::FullStack
         } else {
             ViewTab::Disassembly
+        };
+        let initial_dock = if screenshot_fullstack {
+            BottomDockTab::MemMap
+        } else {
+            BottomDockTab::Stack
         };
         Self {
             engine,
@@ -164,7 +181,7 @@ impl AssemGuiApp {
             show_english: true,
             show_xmm: false,
             selected_addr: None,
-            bottom_dock_tab: BottomDockTab::Stack,
+            bottom_dock_tab: initial_dock,
             cmd_input: String::new(),
             cmd_history: Vec::new(),
             cmd_hist_idx: None,
@@ -195,6 +212,8 @@ impl AssemGuiApp {
             recent_files: list_recent_recordings(),
             screenshot_out,
             screenshot_requested: false,
+            screenshot_fullstack,
+            fullstack_capture_sent: false,
             started_at: Instant::now(),
         }
     }
@@ -436,6 +455,16 @@ impl eframe::App for AssemGuiApp {
         let is_recording = recording_path.is_some();
         self.handle_shortcuts(ctx, is_recording);
 
+        if self.screenshot_fullstack
+            && !self.fullstack_capture_sent
+            && live_snapshot.pid != 0
+            && live_snapshot.total_samples >= 4
+        {
+            self.fullstack_capture_sent = true;
+            self.engine.send(EngineCommand::RefreshMemoryMap);
+            self.engine.send(EngineCommand::CaptureFullSnapshot);
+        }
+
         if let Some(out_path) = self.screenshot_out.clone() {
             let captured_img = ctx.input(|i| {
                 i.events.iter().find_map(|ev| match ev {
@@ -443,6 +472,13 @@ impl eframe::App for AssemGuiApp {
                     _ => None,
                 })
             });
+            let ready = if self.screenshot_fullstack {
+                (full_snapshot.is_some() && !memory_regions.is_empty())
+                    || self.started_at.elapsed() >= Duration::from_secs(6)
+            } else {
+                (live_snapshot.total_samples >= 12 && !live_snapshot.disasm.is_empty())
+                    || self.started_at.elapsed() >= Duration::from_secs(4)
+            };
             if let Some(img) = captured_img {
                 if let Some(parent) = out_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -456,10 +492,7 @@ impl eframe::App for AssemGuiApp {
                     image::ColorType::Rgba8,
                 );
                 ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if !self.screenshot_requested
-                && ((live_snapshot.total_samples >= 12 && !live_snapshot.disasm.is_empty())
-                    || self.started_at.elapsed() >= Duration::from_secs(4))
-            {
+            } else if !self.screenshot_requested && ready {
                 self.screenshot_requested = true;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }

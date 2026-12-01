@@ -124,6 +124,10 @@ struct Cli {
     #[arg(long, hide = true)]
     screenshot: Option<String>,
 
+    /// Hidden flag to pre-open Full Stack / OSI and MemMap views for screenshot capture
+    #[arg(long, hide = true)]
+    screenshot_fullstack: bool,
+
     /// Enable the global SoftICE-style Ctrl+Alt+A pop-up hotkey on startup
     #[arg(long)]
     hotkey: bool,
@@ -238,6 +242,7 @@ pub fn run_app(is_gui_binary: bool) {
             theme_id,
             initial_recording,
             cli.screenshot.map(std::path::PathBuf::from),
+            cli.screenshot_fullstack,
         )
     };
 
