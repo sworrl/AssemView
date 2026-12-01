@@ -14,7 +14,10 @@ It ships with both a native desktop GUI (`assemview-gui.exe`, zero console windo
 
 ## Features
 
-- **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with bordered Process Explorer cards (PID, `x64`/`x86` arch, CPU%, RAM, thread count), center code canvas, and tabbed right telemetry dock (`Stack`, `Hex Dump`, `Modules`, `Search`, `Breaks`). Pass `--tui` for Windows Terminal.
+- **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with bordered Process Explorer cards (PID, `x64`/`x86` arch, CPU%, RAM, thread count), center code canvas, and tabbed right telemetry dock (`Stack`, `Hex Dump`, `MemMap`, `Modules`, `Search`, `Breaks`). Pass `--tui` for Windows Terminal.
+- **Full-Stack Freeze and L1-L7 OSI Snapshot (`Snap All` / `snap`):** Suspend all threads in the target process to capture an atomic snapshot spanning Layer 1 (per-thread registers and x86-64 disassembly), Layer 2 (`VirtualQueryEx` memory map and loaded PE modules), Layers 3-4 (TCP/UDP sockets and port hints), Layers 5-6 (handles, GDI/USER objects, crypto/TLS and renderer stacks), and Layer 7 (HWND/child control hierarchy plus `PrintWindow` PNG preview), saved as `.asvsnap.json` and `_ui.png`.
+- **Virtual Memory Map, Raw Region Capture, and Live Patching:** Inspect committed/reserved memory regions (`MemMap` tab, `map`), save regions to `.bin` plus `.bin.json` sidecar (`dump`), walk 64-bit pointer chains, or patch bytes (`e`/`eb`) with automatic `VirtualProtectEx` and `FlushInstructionCache`.
+- **Internal HTTP/JSON and Streaming API (`127.0.0.1:17890`):** Query snapshots, registers, disassembly, memory maps, live bytes, pointer chains, search hits, and frozen L1-L7 captures or subscribe to live NDJSON frames (`/api/v1/stream`) from any external script or developer tool. Supports `--headless` mode and custom `--api-port`.
 - **Plain-English translation column:** Every decoded instruction gets a readable explanation next to it (`xor eax, eax` becomes `Zero out EAX`, `sub rsp, 0x28` becomes `Reserve 0x28 (40) bytes on stack`, `jne` explains the exact flags), plus live `Ptr/Str` pointer and string dereferencing in the Inspector bar.
 - **SoftICE-style live debugger and console:** Set `0xCC` execution breakpoints (`bpx`, click disassembly address or `BP` gutter) and `DR0..DR3` hardware watchpoints (`bpm <addr|reg> [w|rw|x] [1|2|4|8]`), step over (`F10` / `p`), step out (`so`), resume (`G` / `g`), edit registers (`r rax=1`), browse arbitrary addresses (`u mod!func`), or run commands in the `SoftICE>` bar (`:` in TUI).
 - **Live Hex Dump, Module Browser, and Memory Search:** Inspect 192 bytes of live memory (`d rsp`, click any register or stack slot) with byte-level change highlighting, list loaded DLLs and PE exports (`mod`, `exp`), and scan committed process memory for ASCII, UTF-16LE, or hex byte patterns with `??` wildcards (`s`).
@@ -125,6 +128,9 @@ assemview --system
 | `--record <PATH>` | none | Start recording frames to a `.asv` trace file immediately |
 | `--open <PATH>` | none | Open a saved `.asv` trace directly in Replay Viewer mode |
 | `--hotkey` | off | Enable the global `Ctrl+Alt+A` pop-up hotkey on startup |
+| `--api-port <PORT>` | `17890` | Bind the local HTTP/JSON and NDJSON streaming API on `127.0.0.1` |
+| `--no-api` | off | Disable the local HTTP internal API server |
+| `--headless` | off | Run capture engine and HTTP API without launching GUI or TUI |
 
 ## Keyboard Shortcuts
 
@@ -156,6 +162,7 @@ assemview --system
 ## Documentation
 
 - [Usage Guide](docs/USAGE.md): capture modes, UI panels, safety exclusions, and Windows troubleshooting
+- [Internal API](docs/API.md): localhost HTTP/JSON endpoints, NDJSON streaming, and client examples
 - [Architecture](docs/ARCHITECTURE.md): data pipeline, backwards-sync RIP alignment, PE export parsing, and ETW decoding
 - [Icon Set](docs/ICONS.md): bespoke PNG, ICO, and SVG icon catalog and color palette
 - [Changelog](CHANGELOG.md)

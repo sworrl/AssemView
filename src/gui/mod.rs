@@ -13,8 +13,8 @@ use crate::disasm::{format_arc_gutter, reg_diff_changed};
 use crate::engine::EngineHandle;
 use crate::model::{
     BreakpointInfo, BreakpointKind, CaptureMode, CpuSnapshot, DecodedInsn, EngineCommand,
-    ExportEntry, MemoryHit, MemoryTarget, ModuleEntry, SearchQuery, SyntaxMode, ThemeId,
-    TraceEntry, ViewTab,
+    ExportEntry, FullSnapshot, MemoryHit, MemoryRegion, MemoryTarget, ModuleEntry, SearchQuery,
+    SyntaxMode, ThemeId, TraceEntry, ViewTab,
 };
 use crate::recording::{
     default_recordings_dir, export_recording_text, list_recent_recordings, load_recording,
@@ -79,6 +79,7 @@ pub fn run_gui(
 enum BottomDockTab {
     Stack,
     HexDump,
+    MemMap,
     Modules,
     Search,
     Breaks,
@@ -112,6 +113,11 @@ struct AssemGuiApp {
     exp_filter: String,
     search_mode: GuiSearchKind,
     search_input: String,
+    memmap_filter: String,
+    memmap_exec_only: bool,
+    memmap_rw_only: bool,
+    hex_patch_input: String,
+    full_snap_tex: Option<(String, TextureHandle)>,
     show_launch_modal: bool,
     show_recent_modal: bool,
     proc_filter: String,
@@ -168,6 +174,11 @@ impl AssemGuiApp {
             exp_filter: String::new(),
             search_mode: GuiSearchKind::Ascii,
             search_input: String::new(),
+            memmap_filter: String::new(),
+            memmap_exec_only: false,
+            memmap_rw_only: false,
+            hex_patch_input: String::new(),
+            full_snap_tex: None,
             show_launch_modal: false,
             show_recent_modal: false,
             proc_filter: String::new(),
@@ -391,6 +402,10 @@ impl eframe::App for AssemGuiApp {
             search_hits,
             command_log,
             hotkey_enabled,
+            memory_regions,
+            full_snapshot,
+            target_frozen,
+            api_addr,
         ) = {
             let st = self.engine.state.lock().unwrap();
             (
@@ -411,6 +426,10 @@ impl eframe::App for AssemGuiApp {
                 st.search_hits.clone(),
                 st.command_log.iter().cloned().collect::<Vec<String>>(),
                 st.hotkey_enabled,
+                st.memory_regions.clone(),
+                st.full_snapshot.clone(),
+                st.target_frozen,
+                st.api_addr.clone(),
             )
         };
 
@@ -514,8 +533,10 @@ impl eframe::App for AssemGuiApp {
                     &active_snapshot,
                     &processes,
                     stream.len(),
+                    full_snapshot.as_ref(),
                     is_admin,
                     hotkey_enabled,
+                    api_addr.as_deref(),
                     is_recording,
                     recording_frames,
                     &theme,
@@ -545,6 +566,7 @@ impl eframe::App for AssemGuiApp {
                     &breakpoints,
                     &modules,
                     &selected_module_exports,
+                    &memory_regions,
                     &search_hits,
                     &theme,
                 );
@@ -582,6 +604,7 @@ impl eframe::App for AssemGuiApp {
                     syntax,
                     rate_hz,
                     is_admin,
+                    target_frozen,
                     &theme,
                 );
 
@@ -636,6 +659,9 @@ impl eframe::App for AssemGuiApp {
                             self.render_disasm_view(ui, &active_snapshot, &breakpoints, &theme)
                         }
                         ViewTab::Stream => self.render_stream_view(ui, &stream, &theme),
+                        ViewTab::FullStack => {
+                            self.render_full_stack_view(ui, ctx, full_snapshot.as_ref(), &theme)
+                        }
                     });
             });
 
@@ -923,8 +949,10 @@ impl AssemGuiApp {
         snapshot: &CpuSnapshot,
         processes: &[crate::model::ProcessInfo],
         stream_len: usize,
+        full_snapshot: Option<&FullSnapshot>,
         is_admin: bool,
         hotkey_enabled: bool,
+        api_addr: Option<&str>,
         is_recording: bool,
         recording_frames: u64,
         theme: &Theme,
@@ -1033,6 +1061,21 @@ impl AssemGuiApp {
                 self.open_file_via_dialog();
             }
         }
+        let fs_badge = full_snapshot
+            .map(|s| format!("PID {}", s.pid))
+            .unwrap_or_else(|| "L1-L7".to_string());
+        if rail_nav_item(
+            ui,
+            "Full Stack / OSI",
+            &fs_badge,
+            self.view_tab == ViewTab::FullStack,
+            theme,
+        ) {
+            self.view_tab = ViewTab::FullStack;
+            if full_snapshot.is_none() {
+                self.engine.send(EngineCommand::CaptureFullSnapshot);
+            }
+        }
 
         ui.add_space(4.0);
         ui.separator();
@@ -1069,6 +1112,13 @@ impl AssemGuiApp {
             self.engine
                 .send(EngineCommand::ToggleHotkey(!hotkey_enabled));
         }
+        if let Some(addr) = api_addr {
+            if rail_nav_item(ui, &format!("API: {addr}"), "HTTP", false, theme) {
+                let url = format!("http://{addr}/api/v1/health");
+                ui.ctx().copy_text(url.clone());
+                self.ui_notice = Some(format!("Copied API URL to clipboard: {url}"));
+            }
+        }
 
         if !is_admin {
             ui.add_space(3.0);
@@ -1104,6 +1154,7 @@ impl AssemGuiApp {
         syntax: SyntaxMode,
         rate_hz: f32,
         _is_admin: bool,
+        target_frozen: bool,
         theme: &Theme,
     ) {
         Frame::new()
@@ -1201,6 +1252,36 @@ impl AssemGuiApp {
                             .clicked()
                         {
                             self.engine.send(EngineCommand::DisasmAt(None));
+                        }
+                    }
+
+                    if self.view_tab != ViewTab::Replay {
+                        if ui
+                            .button(
+                                RichText::new("Snap All (L1-L7)")
+                                    .color(theme.symbol.to_egui()),
+                            )
+                            .on_hover_text("Freeze process, capture all 7 OSI layers (UI, sockets, memory, threads), and open Full Stack view")
+                            .clicked()
+                        {
+                            self.view_tab = ViewTab::FullStack;
+                            self.engine.send(EngineCommand::CaptureFullSnapshot);
+                        }
+                        let freeze_lbl = if target_frozen { "Thaw" } else { "Freeze" };
+                        if ui
+                            .button(RichText::new(freeze_lbl).color(if target_frozen {
+                                theme.changed_highlight.to_egui()
+                            } else {
+                                theme.text_primary.to_egui()
+                            }))
+                            .on_hover_text("Suspend or resume all threads in the target process")
+                            .clicked()
+                        {
+                            if target_frozen {
+                                self.engine.send(EngineCommand::ThawTarget);
+                            } else {
+                                self.engine.send(EngineCommand::FreezeTarget);
+                            }
                         }
                     }
 
@@ -1728,6 +1809,206 @@ impl AssemGuiApp {
             });
     }
 
+    fn render_full_stack_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        full_snap: Option<&FullSnapshot>,
+        theme: &Theme,
+    ) {
+        let Some(snap) = full_snap else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("No full-stack freeze snapshot captured yet.")
+                            .monospace()
+                            .color(theme.text_muted.to_egui()),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .button("Freeze Target & Capture All 7 OSI Layers (L1-L7)")
+                        .clicked()
+                    {
+                        self.engine.send(EngineCommand::CaptureFullSnapshot);
+                    }
+                });
+            });
+            return;
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("full_stack_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(theme.header_bg.to_egui())
+                    .corner_radius(6.0)
+                    .stroke(Stroke::new(1.0_f32, theme.accent_border.to_egui()))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} (PID {}) | {} threads | {} regions ({} MB) | {} modules | {} sockets | {} HWNDs",
+                                    snap.process_name,
+                                    snap.pid,
+                                    snap.threads.len(),
+                                    snap.memory_regions.len(),
+                                    snap.total_committed_kb / 1024,
+                                    snap.modules.len(),
+                                    snap.sockets.len(),
+                                    snap.windows.len(),
+                                ))
+                                .monospace()
+                                .strong()
+                                .color(theme.changed_highlight.to_egui()),
+                            );
+                            if ui.small_button("Recapture Snapshot").clicked() {
+                                self.engine.send(EngineCommand::CaptureFullSnapshot);
+                            }
+                        });
+                        if !snap.image_path.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Image: {}", snap.image_path))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.text_muted.to_egui()),
+                            );
+                        }
+                        if let Some(jp) = &snap.saved_json_path {
+                            ui.label(
+                                RichText::new(format!("Saved JSON: {jp}"))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.symbol.to_egui()),
+                            );
+                        }
+                    });
+
+                ui.add_space(6.0);
+
+                // Visual UI surface PNG capture if a visible top-level window was captured
+                if let Some(png_path) = &snap.ui_screenshot_path {
+                    let needs_load = self
+                        .full_snap_tex
+                        .as_ref()
+                        .map(|(p, _)| p != png_path)
+                        .unwrap_or(true);
+                    if needs_load {
+                        if let Ok(img) = image::open(png_path) {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let cimg = ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                rgba.as_raw(),
+                            );
+                            let tex = ctx.load_texture(
+                                format!("snap_ui_{}", snap.timestamp_ms),
+                                cimg,
+                                TextureOptions::LINEAR,
+                            );
+                            self.full_snap_tex = Some((png_path.clone(), tex));
+                        }
+                    }
+
+                    if let Some((_, tex)) = &self.full_snap_tex {
+                        egui::CollapsingHeader::new(
+                            RichText::new("Captured L7 Application UI Surface (PrintWindow)")
+                                .monospace()
+                                .strong()
+                                .color(theme.symbol.to_egui()),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let [tw, th] = tex.size();
+                            let max_w = (ui.available_width() - 16.0).clamp(240.0, 720.0);
+                            let scale = (max_w / (tw.max(1) as f32)).min(1.0);
+                            let sz = Vec2::new(tw as f32 * scale, th as f32 * scale);
+                            ui.image((tex.id(), sz));
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                // All 7 OSI layers from L7 UI down to L1 Assembly
+                for layer in &snap.osi_layers {
+                    let layer_col = match layer.layer {
+                        7 => theme.symbol.to_egui(),
+                        6 => theme.cat_simd.to_egui(),
+                        5 => theme.keyword.to_egui(),
+                        4 | 3 => theme.cat_flow.to_egui(),
+                        2 => theme.cat_move.to_egui(),
+                        _ => theme.changed_highlight.to_egui(),
+                    };
+                    Frame::new()
+                        .fill(theme.panel_bg.to_egui())
+                        .corner_radius(6.0)
+                        .stroke(Stroke::new(1.0_f32, theme.border.to_egui()))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            let title = format!("L{} {} - {}", layer.layer, layer.name, layer.summary);
+                            egui::CollapsingHeader::new(
+                                RichText::new(title).monospace().strong().color(layer_col),
+                            )
+                            .id_salt(format!("osi_layer_{}", layer.layer))
+                            .default_open(layer.layer == 7 || layer.layer == 4 || layer.layer == 1)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&layer.title)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.text_muted.to_egui()),
+                                );
+                                ui.add_space(2.0);
+                                for item in &layer.items {
+                                    ui.label(
+                                        RichText::new(item)
+                                            .monospace()
+                                            .small()
+                                            .color(theme.text_primary.to_egui()),
+                                    );
+                                }
+                                if layer.layer == 1 && !snap.threads.is_empty() {
+                                    ui.add_space(4.0);
+                                    for t in snap.threads.iter().take(6) {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  TID {:<6} RIP=0x{:016X} RSP=0x{:016X}",
+                                                    t.tid, t.regs.rip, t.regs.rsp
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .color(theme.address.to_egui()),
+                                            );
+                                            if ui.small_button("u").on_hover_text("Disassemble thread RIP").clicked() {
+                                                self.view_tab = ViewTab::Disassembly;
+                                                self.engine.send(EngineCommand::DisasmAt(Some(t.regs.rip)));
+                                            }
+                                            if ui.small_button("d").on_hover_text("Hex dump thread RSP").clicked() {
+                                                self.engine.send(EngineCommand::SetMemoryTarget(
+                                                    MemoryTarget::FixedAddress(t.regs.rsp),
+                                                ));
+                                                self.bottom_dock_tab = BottomDockTab::HexDump;
+                                            }
+                                            if let Some(first) = t.disasm.iter().find(|i| i.is_rip) {
+                                                ui.label(
+                                                    RichText::new(&first.plain_text)
+                                                        .monospace()
+                                                        .small()
+                                                        .color(theme.text_primary.to_egui()),
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
     fn render_registers_panel(&mut self, ui: &mut egui::Ui, snapshot: &CpuSnapshot, theme: &Theme) {
         ui.horizontal(|ui| {
             ui.label(
@@ -1859,6 +2140,7 @@ impl AssemGuiApp {
         breakpoints: &[BreakpointInfo],
         modules: &[ModuleEntry],
         exports: &[ExportEntry],
+        memory_regions: &[MemoryRegion],
         search_hits: &[MemoryHit],
         theme: &Theme,
     ) {
@@ -1866,6 +2148,10 @@ impl AssemGuiApp {
             let tabs = [
                 (BottomDockTab::Stack, "Stack".to_string()),
                 (BottomDockTab::HexDump, "Hex Dump".to_string()),
+                (
+                    BottomDockTab::MemMap,
+                    format!("MemMap ({})", memory_regions.len()),
+                ),
                 (
                     BottomDockTab::Modules,
                     format!("Modules ({})", modules.len()),
@@ -1908,6 +2194,9 @@ impl AssemGuiApp {
                     if tab == BottomDockTab::Modules && modules.is_empty() {
                         self.engine.send(EngineCommand::RefreshModules);
                     }
+                    if tab == BottomDockTab::MemMap && memory_regions.is_empty() {
+                        self.engine.send(EngineCommand::RefreshMemoryMap);
+                    }
                 }
             }
         });
@@ -1919,6 +2208,7 @@ impl AssemGuiApp {
             BottomDockTab::HexDump => {
                 self.render_hex_dump_panel(ui, snapshot, memory_target, theme)
             }
+            BottomDockTab::MemMap => self.render_memmap_panel(ui, memory_regions, theme),
             BottomDockTab::Modules => self.render_modules_panel(ui, modules, exports, theme),
             BottomDockTab::Search => self.render_search_panel(ui, search_hits, theme),
             BottomDockTab::Breaks => self.render_breaks_panel(ui, breakpoints, theme),
@@ -2016,7 +2306,30 @@ impl AssemGuiApp {
                 let cmd = format!("d {}", self.mem_addr_input.trim());
                 self.engine.send(EngineCommand::RunConsoleCommand(cmd));
             }
+            if let Some(dump) = &snapshot.memory_dump {
+                if ui.small_button("Dump 4KB").clicked() {
+                    self.engine.send(EngineCommand::DumpMemoryRegion {
+                        addr: dump.base_addr,
+                        len: 4096,
+                        path: None,
+                    });
+                }
+            }
         });
+
+        if let Some(dump) = &snapshot.memory_dump {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex_patch_input)
+                        .desired_width(190.0)
+                        .hint_text("Patch hex bytes: e.g. 90 90 CC"),
+                );
+                if ui.small_button("Write").clicked() && !self.hex_patch_input.trim().is_empty() {
+                    let cmd = format!("eb 0x{:X} {}", dump.base_addr, self.hex_patch_input.trim());
+                    self.engine.send(EngineCommand::RunConsoleCommand(cmd));
+                }
+            });
+        }
 
         ui.add_space(4.0);
         let Some(dump) = &snapshot.memory_dump else {
@@ -2113,6 +2426,134 @@ impl AssemGuiApp {
                                 },
                             );
                             ui.label(job);
+                        }
+                    });
+            });
+    }
+
+    fn render_memmap_panel(&mut self, ui: &mut egui::Ui, regions: &[MemoryRegion], theme: &Theme) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Refresh").clicked() {
+                self.engine.send(EngineCommand::RefreshMemoryMap);
+            }
+            ui.checkbox(&mut self.memmap_exec_only, "Exec");
+            ui.checkbox(&mut self.memmap_rw_only, "RW");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.memmap_filter)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Filter addr/module/prot..."),
+            );
+        });
+        ui.add_space(4.0);
+
+        let fq = self.memmap_filter.to_ascii_lowercase();
+        Frame::new()
+            .fill(theme.code_bg.to_egui())
+            .corner_radius(6.0)
+            .stroke(Stroke::new(1.0_f32, theme.border.to_egui()))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("memmap_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if regions.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No memory map loaded yet. Click Refresh or run `map`.",
+                                )
+                                .monospace()
+                                .small()
+                                .color(theme.text_muted.to_egui()),
+                            );
+                        }
+                        for r in regions
+                            .iter()
+                            .filter(|r| {
+                                let matches_f = fq.is_empty()
+                                    || format!("{:x}", r.base).contains(&fq)
+                                    || r.protect.to_ascii_lowercase().contains(&fq)
+                                    || r.region_type.to_ascii_lowercase().contains(&fq)
+                                    || r.module
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .contains(&fq);
+                                let matches_exec = !self.memmap_exec_only || r.executable;
+                                let matches_rw = !self.memmap_rw_only || r.writable;
+                                matches_f && matches_exec && matches_rw
+                            })
+                            .take(250)
+                        {
+                            let prot_col = if r.executable && r.writable {
+                                theme.rec_red.to_egui()
+                            } else if r.executable {
+                                theme.cat_simd.to_egui()
+                            } else if r.writable {
+                                theme.changed_highlight.to_egui()
+                            } else {
+                                theme.text_muted.to_egui()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{:012X}", r.base))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.address.to_egui()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:>6}K", r.size / 1024))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.text_muted.to_egui()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:<4}", r.protect))
+                                        .monospace()
+                                        .small()
+                                        .strong()
+                                        .color(prot_col),
+                                );
+                                if ui
+                                    .small_button("d")
+                                    .on_hover_text("Hex dump region")
+                                    .clicked()
+                                {
+                                    self.engine.send(EngineCommand::SetMemoryTarget(
+                                        MemoryTarget::FixedAddress(r.base),
+                                    ));
+                                    self.mem_addr_input = format!("0x{:X}", r.base);
+                                    self.bottom_dock_tab = BottomDockTab::HexDump;
+                                }
+                                if r.executable
+                                    && ui
+                                        .small_button("u")
+                                        .on_hover_text("Disassemble region")
+                                        .clicked()
+                                {
+                                    self.view_tab = ViewTab::Disassembly;
+                                    self.engine.send(EngineCommand::DisasmAt(Some(r.base)));
+                                }
+                                if r.readable
+                                    && ui
+                                        .small_button("Dump")
+                                        .on_hover_text("Save region bytes (.bin + .json)")
+                                        .clicked()
+                                {
+                                    self.engine.send(EngineCommand::DumpMemoryRegion {
+                                        addr: r.base,
+                                        len: (r.size as usize).min(1024 * 1024),
+                                        path: None,
+                                    });
+                                }
+                                let mod_lbl = r.module.as_deref().unwrap_or(&r.region_type);
+                                ui.label(
+                                    RichText::new(truncate_str(mod_lbl, 16))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.symbol.to_egui()),
+                                );
+                            });
                         }
                     });
             });

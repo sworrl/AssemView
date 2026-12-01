@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0 (2026-12-01)
+
+Developer memory mapping, full-stack freeze/snapshot across OSI Layers 1-7, and local internal HTTP/NDJSON API.
+
+- Added `Full Stack / OSI` (`Snap All (L1-L7)` and `snap` command) with `ProcessFreezeGuard` atomic thread suspension, `Freeze`/`Thaw` controls, per-thread L1 disassembly and registers, L2 `VirtualQueryEx` memory map and loaded modules, L3-L4 TCP/UDP socket table with port hints, L5-L6 handle/GDI/USER/crypto/render stack detection, L7 HWND control hierarchy plus `PrintWindow` PNG capture, and `.asvsnap.json` export.
+- Added virtual memory map explorer (`MemMap` tab, `map`), raw memory region capture to `.bin` + `.bin.json` (`dump`, `Dump 4KB`), multi-byte live patching (`e`/`eb`, `Patch` input in `Hex Dump`) using `VirtualProtectEx` + `FlushInstructionCache`, and 64-bit pointer-chain resolution.
+- Added localhost HTTP/1.1 JSON and NDJSON streaming internal API on `127.0.0.1:17890` (`--api-port`, `--no-api`, `--headless`, and click-to-copy `API` pill in the GUI left rail), documented in [docs/API.md](docs/API.md).
+
 ## v0.2.0 (2026-11-30)
 
 SoftICE-inspired debugging workflow additions and Process Explorer upgrade.

@@ -496,7 +496,7 @@ impl TuiApp {
         };
 
         match self.view_tab {
-            ViewTab::Disassembly | ViewTab::Replay => {
+            ViewTab::Disassembly | ViewTab::Replay | ViewTab::FullStack => {
                 self.render_disasm(f, code_area, snapshot, theme)
             }
             ViewTab::Stream => self.render_stream(f, code_area, stream, theme),
@@ -515,7 +515,7 @@ impl TuiApp {
         }
 
         let selected_insn = match self.view_tab {
-            ViewTab::Disassembly | ViewTab::Replay => snapshot
+            ViewTab::Disassembly | ViewTab::Replay | ViewTab::FullStack => snapshot
                 .disasm
                 .get(
                     self.selected_row

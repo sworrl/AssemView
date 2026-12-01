@@ -34,6 +34,19 @@ pub enum ParsedCommand {
         module: String,
         filter: String,
     },
+    ListMemoryMap(String),
+    DumpRegionToFile {
+        target: AddrExpr,
+        len: usize,
+        path: Option<String>,
+    },
+    WriteMemory {
+        target: AddrExpr,
+        bytes: Vec<u8>,
+    },
+    CaptureSnapshot,
+    FreezeTarget,
+    ThawTarget,
     Help,
 }
 
@@ -225,6 +238,56 @@ pub fn parse_command(input: &str) -> Result<ParsedCommand, String> {
                 filter,
             })
         }
+        "map" | "vmmap" => Ok(ParsedCommand::ListMemoryMap(rest.to_string())),
+        "dump" => {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 2 {
+                return Err(
+                    "Usage: dump <addr|reg|mod!func> <len_bytes_or_0xHex> [path]".to_string(),
+                );
+            }
+            let target = parse_addr_expr(parts[0]);
+            let len_str = parts[1].trim();
+            let len = if let Some(h) = len_str
+                .strip_prefix("0x")
+                .or_else(|| len_str.strip_prefix("0X"))
+            {
+                usize::from_str_radix(h, 16)
+            } else {
+                len_str.parse::<usize>()
+            }
+            .map_err(|_| format!("Invalid dump length '{len_str}'"))?;
+            let path = if parts.len() > 2 {
+                Some(parts[2..].join(" "))
+            } else {
+                None
+            };
+            Ok(ParsedCommand::DumpRegionToFile { target, len, path })
+        }
+        "e" | "eb" | "patch" => {
+            let mut parts = rest.split_whitespace();
+            let Some(addr_s) = parts.next() else {
+                return Err("Usage: e <addr|reg> <hex byte> [hex byte ...]".to_string());
+            };
+            let target = parse_addr_expr(addr_s);
+            let mut bytes = Vec::new();
+            for tok in parts {
+                let clean = tok
+                    .strip_prefix("0x")
+                    .or_else(|| tok.strip_prefix("0X"))
+                    .unwrap_or(tok);
+                let b = u8::from_str_radix(clean, 16)
+                    .map_err(|_| format!("Invalid hex byte '{tok}'"))?;
+                bytes.push(b);
+            }
+            if bytes.is_empty() {
+                return Err("Usage: e <addr|reg> <hex byte> [hex byte ...]".to_string());
+            }
+            Ok(ParsedCommand::WriteMemory { target, bytes })
+        }
+        "snap" | "snapshot" => Ok(ParsedCommand::CaptureSnapshot),
+        "freeze" | "suspend" => Ok(ParsedCommand::FreezeTarget),
+        "thaw" | "resume" => Ok(ParsedCommand::ThawTarget),
         other => Err(format!(
             "Unknown command '{other}'. Type 'help' for SoftICE commands."
         )),
@@ -232,7 +295,7 @@ pub fn parse_command(input: &str) -> Result<ParsedCommand, String> {
 }
 
 pub fn help_summary() -> &'static str {
-    "Commands: u [addr|sym] | d <addr|reg> | bpx <addr|sym> | bpm <addr|reg> [w|rw|x] [1|2|4|8] | bl | bc <id|*> | r <reg>=<hex> | g | t | p | so | s \"ascii\" / u\"utf16\" / <hex ??> | mod [filter] | exp <mod> [filter]"
+    "Commands: u [addr|sym] | d <addr|reg> | map [filter] | dump <addr> <len> | e <addr> <bytes...> | snap | freeze | thaw | bpx/bpm/bl/bc | r <reg>=<hex> | g/t/p/so | s | mod | exp"
 }
 
 #[cfg(test)]
@@ -281,6 +344,30 @@ mod tests {
         assert!(matches!(
             parse_command("s u\"Hello\"").unwrap(),
             ParsedCommand::Search(SearchQuery::Utf16(ref s)) if s == "Hello"
+        ));
+        assert!(matches!(
+            parse_command("map kernel").unwrap(),
+            ParsedCommand::ListMemoryMap(ref s) if s == "kernel"
+        ));
+        assert!(matches!(
+            parse_command("dump rsp 0x1000").unwrap(),
+            ParsedCommand::DumpRegionToFile { len: 0x1000, .. }
+        ));
+        assert!(matches!(
+            parse_command("eb rip 90 90 CC").unwrap(),
+            ParsedCommand::WriteMemory { ref bytes, .. } if bytes == &[0x90, 0x90, 0xCC]
+        ));
+        assert!(matches!(
+            parse_command("snap").unwrap(),
+            ParsedCommand::CaptureSnapshot
+        ));
+        assert!(matches!(
+            parse_command("freeze").unwrap(),
+            ParsedCommand::FreezeTarget
+        ));
+        assert!(matches!(
+            parse_command("thaw").unwrap(),
+            ParsedCommand::ThawTarget
         ));
     }
 }

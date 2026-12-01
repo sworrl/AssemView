@@ -107,6 +107,7 @@ pub enum ViewTab {
     Disassembly,
     Stream,
     Replay,
+    FullStack,
 }
 
 impl ViewTab {
@@ -115,6 +116,7 @@ impl ViewTab {
             ViewTab::Disassembly => ViewTab::Stream,
             ViewTab::Stream => ViewTab::Disassembly,
             ViewTab::Replay => ViewTab::Disassembly,
+            ViewTab::FullStack => ViewTab::Disassembly,
         }
     }
 }
@@ -330,7 +332,7 @@ pub struct TraceEntry {
     pub repeat_count: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub parent_pid: u32,
@@ -343,7 +345,7 @@ pub struct ProcessInfo {
     pub excluded_reason: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryTarget {
     FollowRegister(String),
     FixedAddress(u64),
@@ -355,7 +357,7 @@ impl Default for MemoryTarget {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryDump {
     pub base_addr: u64,
     pub bytes: Vec<u8>,
@@ -363,7 +365,85 @@ pub struct MemoryDump {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRegion {
+    pub base: u64,
+    pub size: u64,
+    pub state: String,
+    pub region_type: String,
+    pub protect: String,
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+    pub module: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub tid: u32,
+    pub symbol: Option<String>,
+    pub regs: Registers,
+    pub disasm: Vec<DecodedInsn>,
+    pub stack: Vec<StackSlot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocketEntry {
+    pub protocol: String,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub state: String,
+    pub app_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiWindowNode {
+    pub hwnd: u64,
+    pub parent_hwnd: u64,
+    pub depth: usize,
+    pub class_name: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsiLayerSummary {
+    pub layer: u8,
+    pub name: String,
+    pub title: String,
+    pub summary: String,
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullSnapshot {
+    pub timestamp_ms: u64,
+    pub pid: u32,
+    pub process_name: String,
+    pub image_path: String,
+    pub frozen_capture: bool,
+    pub handle_count: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub total_committed_kb: u64,
+    pub threads: Vec<ThreadSnapshot>,
+    pub memory_regions: Vec<MemoryRegion>,
+    pub modules: Vec<ModuleEntry>,
+    pub sockets: Vec<SocketEntry>,
+    pub windows: Vec<UiWindowNode>,
+    pub osi_layers: Vec<OsiLayerSummary>,
+    pub ui_screenshot_path: Option<String>,
+    pub saved_json_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchMode {
     Execute,
     Write,
@@ -380,13 +460,13 @@ impl WatchMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BreakpointKind {
     SoftwareExec,
     HardwareWatch { mode: WatchMode, size: u8 },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BreakpointInfo {
     pub id: u32,
     pub address: u64,
@@ -396,21 +476,21 @@ pub struct BreakpointInfo {
     pub hit_count: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleEntry {
     pub name: String,
     pub base: u64,
     pub size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportEntry {
     pub name: String,
     pub address: u64,
     pub rva: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryHit {
     pub address: u64,
     pub preview: String,
@@ -424,7 +504,7 @@ pub enum SearchQuery {
     HexPattern(Vec<Option<u8>>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpuSnapshot {
     pub mode: CaptureMode,
     pub paused: bool,
@@ -527,6 +607,19 @@ pub enum EngineCommand {
         module_name: String,
         filter: String,
     },
+    RefreshMemoryMap,
+    DumpMemoryRegion {
+        addr: u64,
+        len: usize,
+        path: Option<String>,
+    },
+    WriteMemoryBytes {
+        addr: u64,
+        bytes: Vec<u8>,
+    },
+    CaptureFullSnapshot,
+    FreezeTarget,
+    ThawTarget,
     SearchMemory(SearchQuery),
     RunConsoleCommand(String),
     ToggleHotkey(bool),
@@ -548,9 +641,13 @@ pub struct SharedViewState {
     pub breakpoints: Vec<BreakpointInfo>,
     pub modules: Vec<ModuleEntry>,
     pub selected_module_exports: Vec<ExportEntry>,
+    pub memory_regions: Vec<MemoryRegion>,
+    pub full_snapshot: Option<FullSnapshot>,
+    pub target_frozen: bool,
     pub search_hits: Vec<MemoryHit>,
     pub command_log: VecDeque<String>,
     pub hotkey_enabled: bool,
+    pub api_addr: Option<String>,
     pub version: u64,
 }
 
@@ -571,9 +668,13 @@ impl SharedViewState {
             breakpoints: Vec::new(),
             modules: Vec::new(),
             selected_module_exports: Vec::new(),
+            memory_regions: Vec::new(),
+            full_snapshot: None,
+            target_frozen: false,
             search_hits: Vec::new(),
             command_log: VecDeque::with_capacity(64),
             hotkey_enabled: false,
+            api_addr: None,
             version: 0,
         }
     }

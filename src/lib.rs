@@ -1,3 +1,4 @@
+pub mod api;
 pub mod commands;
 pub mod demo_worker;
 pub mod disasm;
@@ -127,6 +128,18 @@ struct Cli {
     #[arg(long)]
     hotkey: bool,
 
+    /// Port for the local HTTP/JSON & NDJSON internal API server (127.0.0.1)
+    #[arg(long, default_value_t = 17890)]
+    api_port: u16,
+
+    /// Disable the local HTTP/JSON internal API server
+    #[arg(long)]
+    no_api: bool,
+
+    /// Run headless (capture engine + internal HTTP API only, without GUI/TUI)
+    #[arg(long)]
+    headless: bool,
+
     /// Hidden internal flag used when spawning the built-in demo workload
     #[arg(long, hide = true)]
     internal_demo_worker: bool,
@@ -180,11 +193,41 @@ pub fn run_app(is_gui_binary: bool) {
     };
 
     let engine = spawn_engine(initial, syntax, cli.rate);
+    let _api_handle = if !cli.no_api {
+        match api::start_api_server(
+            cli.api_port,
+            std::sync::Arc::clone(&engine.state),
+            engine.tx.clone(),
+        ) {
+            Ok(h) => {
+                engine.state.lock().unwrap().api_addr = Some(h.addr.clone());
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("AssemView API warning: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if cli.hotkey {
         engine.send(EngineCommand::ToggleHotkey(true));
     }
     if let Some(rec_path) = cli.record {
         engine.send(EngineCommand::StartRecording(Some(rec_path)));
+    }
+
+    if cli.headless {
+        let addr_msg = _api_handle
+            .as_ref()
+            .map(|h| h.addr.as_str())
+            .unwrap_or("disabled");
+        println!("AssemView headless engine active. API listening on http://{addr_msg}");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 
     let res = if use_tui {

@@ -45,9 +45,9 @@ assemview --system
 ### Bespoke Corset Obsidian Workstation Layout
 
 - **Custom Titlebar:** Drag anywhere on the top bar to move the window, double-click to maximize, and view live telemetry capsules (target process, logical core count, sample rate, and active recording or replay status).
-- **Left Command Rail:** One-click `Record Trace (R)`, `Load .asv (O)`, `Recent`, and `Launch (L)` buttons at the top, navigation pills (`Live Disassembly`, `Execution Stream`, `Replay Viewer`, `Demo Single-Step`, `All-Cores ETW`, `Pop-Up Hotkey (Ctrl+Alt+A)`), and the live **Process Explorer**. Each process card shows status, `PID`, architecture (`x64`/`x86`), CPU %, working-set RAM, and thread count. Click any ready process to watch it live, or click `Step` to attach in single-step mode.
-- **Center Workspace:** Displays the context header card (including `Step Over (F10)`, `Step Out`, `Go (G)`, and `Return to RIP` in debug mode), optional recording or replay scrubber bar, colored disassembly or execution stream with clickable `BP` breakpoint gutter badges, and bottom instruction inspector + `SoftICE>` command console.
-- **Right Telemetry Dock:** Shows live `CPU Registers`, `RFLAGS` badges, collapsible `XMM0..XMM7`, and a 5-tab bottom dock (`Stack`, `Hex Dump`, `Modules`, `Search`, `Breaks`). Clicking any register or stack value jumps the `Hex Dump` tab to that address.
+- **Left Command Rail:** One-click `Record Trace (R)`, `Load .asv (O)`, `Recent`, and `Launch (L)` buttons at the top, navigation pills (`Live Disassembly`, `Execution Stream`, `Replay Viewer`, `Full Stack / OSI`, `Demo Single-Step`, `All-Cores ETW`, `Pop-Up Hotkey (Ctrl+Alt+A)`, and click-to-copy `API: 127.0.0.1:17890`), and the live **Process Explorer**. Each process card shows status, `PID`, architecture (`x64`/`x86`), CPU %, working-set RAM, and thread count. Click any ready process to watch it live, or click `Step` to attach in single-step mode.
+- **Center Workspace:** Displays the context header card (including `Step Over (F10)`, `Step Out`, `Go (G)`, `Snap All (L1-L7)`, `Freeze`/`Thaw`, and `Return to RIP`), optional recording or replay scrubber bar, colored disassembly or execution stream with clickable `BP` breakpoint gutter badges (or the L1-L7 `Full Stack / OSI` breakdown), and bottom instruction inspector + `SoftICE>` command console.
+- **Right Telemetry Dock:** Shows live `CPU Registers`, `RFLAGS` badges, collapsible `XMM0..XMM7`, and a 6-tab bottom dock (`Stack`, `Hex Dump`, `MemMap`, `Modules`, `Search`, `Breaks`). Clicking any register or stack value jumps the `Hex Dump` tab to that address, and `Hex Dump` supports quick `Dump 4KB` and live hex `Patch` writes.
 
 ## SoftICE Command Console
 
@@ -57,13 +57,18 @@ Type commands in the bottom `SoftICE>` bar in the GUI (Up/Down recalls history) 
 |---|---|
 | `u [<addr\|reg\|mod!func>]` | Disassemble at an address or symbol (`u` alone returns to `RIP`) |
 | `d [<addr\|reg\|mod!func>]` | Dump 192 hex + ASCII bytes (`d rsp`, `d rcx`, `d 0x...`) |
+| `map [filter]` | Enumerate virtual memory regions (`COMMIT`/`RESERVE`, protections, module owners) |
+| `dump <addr\|reg> <len> [path]` | Save a raw memory region to `.bin` plus `.bin.json` metadata |
+| `e <addr\|reg> <bytes...>` | Patch hex bytes at target address (`VirtualProtectEx` + `FlushInstructionCache`) |
+| `snap` | Freeze target process and capture full L1-L7 OSI snapshot + UI PNG + `.asvsnap.json` |
+| `freeze` / `thaw` | Suspend or resume all threads in the active target process |
 | `bpx <addr\|reg\|mod!func>` | Set a software `0xCC` execution breakpoint |
 | `bpm <addr\|reg> [w\|rw\|x] [1\|2\|4\|8]` | Set a hardware watchpoint via `DR0..DR3` and `DR7` |
 | `bl` | List active breakpoints and watchpoints |
 | `bc <id\|*>` | Clear one breakpoint by ID or `*` to clear all |
 | `r <reg>=<hex_value>` | Modify a general-purpose register or `RIP` live while paused |
 | `g` / `t` / `p` / `so` | Go (run free), single-step (`t`), step over (`p`), or step out (`so`) |
-| `s "<ascii>"` / `s -u "<utf16>"` / `s <aa bb ?? cc>` | Search committed process memory for strings or hex byte patterns |
+| `s "<ascii>"` / `s u"<utf16>"` / `s <aa bb ?? cc>` | Search committed process memory for strings or hex byte patterns |
 | `mod [filter]` / `exp <mod> [filter]` | List loaded modules or exported symbols in the target process |
 | `help` | Print command summary |
 

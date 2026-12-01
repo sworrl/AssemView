@@ -4,6 +4,7 @@ pub mod hotkey;
 pub mod memory;
 pub mod process;
 pub mod sampler;
+pub mod snapshot;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

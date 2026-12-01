@@ -8,7 +8,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
 use crate::commands::{help_summary, parse_command, AddrExpr, ParsedCommand};
@@ -22,10 +23,12 @@ use crate::win::debugger::{run_debugger_loop, DebugFrame, DebugTarget, StepContr
 use crate::win::etw::EtwSession;
 use crate::win::hotkey::{GlobalHotkeyHandle, HotkeyTrigger};
 use crate::win::memory::{
-    read_process_memory, search_process_memory, KernelSymbolCache, SymbolCache,
+    dump_memory_region, enumerate_memory_regions, read_process_memory, search_process_memory,
+    write_process_bytes_with_protect, KernelSymbolCache, SymbolCache,
 };
 use crate::win::process::{pick_busiest_thread, ProcessTracker};
 use crate::win::sampler::reg_value_by_name;
+use crate::win::snapshot::{capture_full_snapshot, ProcessFreezeGuard};
 use crate::win::{is_elevated, SafeHandle};
 
 #[derive(Debug, Clone)]
@@ -161,6 +164,7 @@ fn engine_loop(
     let mut backend = ActiveBackend::Idle;
     let mut demo_child: Option<Child> = None;
     let mut hotkey_handle: Option<GlobalHotkeyHandle> = None;
+    let mut active_freeze: Option<(u32, ProcessFreezeGuard)> = None;
     let mut paused = false;
     let mut step_once_live = false;
     let mut seq_counter: u64 = 0;
@@ -254,6 +258,7 @@ fn engine_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 EngineCommand::Shutdown => {
+                    thaw_target(&mut active_freeze, &state);
                     if let Some(mut hk) = hotkey_handle.take() {
                         hk.stop();
                     }
@@ -441,6 +446,30 @@ fn engine_loop(
                 } => {
                     load_exports_for_backend(&backend, &state, &module_name, &filter);
                 }
+                EngineCommand::RefreshMemoryMap => {
+                    refresh_memory_map_for_backend(&backend, &state);
+                }
+                EngineCommand::DumpMemoryRegion { addr, len, path } => {
+                    dump_region_for_backend(&backend, &state, addr, len, path.as_deref());
+                }
+                EngineCommand::WriteMemoryBytes { addr, bytes } => {
+                    write_bytes_for_backend(&backend, &state, addr, &bytes);
+                }
+                EngineCommand::CaptureFullSnapshot => {
+                    capture_full_snapshot_cmd(&state, active_freeze.is_some());
+                }
+                EngineCommand::FreezeTarget => {
+                    freeze_current_target(&mut active_freeze, &state, &mut paused);
+                }
+                EngineCommand::ThawTarget => {
+                    thaw_target(&mut active_freeze, &state);
+                    paused = false;
+                    let mut st = state.lock().unwrap();
+                    st.snapshot.paused = false;
+                    st.version += 1;
+                    drop(st);
+                    push_cmd_log(&state, "Thawed target process threads.".to_string());
+                }
                 EngineCommand::SearchMemory(query) => {
                     run_memory_search(&backend, &state, &query);
                 }
@@ -452,6 +481,7 @@ fn engine_loop(
                         &mut paused,
                         &mut step_once_live,
                         &mut disasm_override_addr,
+                        &mut active_freeze,
                     );
                 }
                 EngineCommand::StartRecording(opt_path) => {
@@ -574,11 +604,13 @@ fn engine_loop(
                     }
                 }
                 EngineCommand::AttachSample(pid, name) => {
+                    thaw_target(&mut active_freeze, &state);
                     kill_child(&mut demo_child);
                     paused = false;
                     start_live_sample(pid, name, &mut backend, &state);
                 }
                 EngineCommand::AttachStep(pid, name) => {
+                    thaw_target(&mut active_freeze, &state);
                     kill_child(&mut demo_child);
                     paused = false;
                     start_attach_step(pid, name, paused, &mut backend, &state, &recorder);
@@ -588,6 +620,7 @@ fn engine_loop(
                     args,
                     single_step,
                 } => {
+                    thaw_target(&mut active_freeze, &state);
                     kill_child(&mut demo_child);
                     paused = false;
                     start_launch(
@@ -603,6 +636,7 @@ fn engine_loop(
                     );
                 }
                 EngineCommand::LaunchDemo { single_step } => {
+                    thaw_target(&mut active_freeze, &state);
                     kill_child(&mut demo_child);
                     paused = false;
                     start_demo(
@@ -615,6 +649,7 @@ fn engine_loop(
                     );
                 }
                 EngineCommand::StartSystemEtw => {
+                    thaw_target(&mut active_freeze, &state);
                     kill_child(&mut demo_child);
                     paused = false;
                     start_etw(logical_cores, &mut backend, &state, &mut tracker);
@@ -1307,6 +1342,167 @@ fn run_memory_search(
     push_cmd_log(state, format!("Memory search found {count} matches."));
 }
 
+fn thaw_target(
+    active_freeze: &mut Option<(u32, ProcessFreezeGuard)>,
+    state: &Arc<Mutex<SharedViewState>>,
+) {
+    if let Some((_pid, guard)) = active_freeze.take() {
+        drop(guard);
+        let mut st = state.lock().unwrap();
+        st.target_frozen = false;
+        st.version += 1;
+    }
+}
+
+fn freeze_current_target(
+    active_freeze: &mut Option<(u32, ProcessFreezeGuard)>,
+    state: &Arc<Mutex<SharedViewState>>,
+    paused: &mut bool,
+) {
+    let (pid, pname) = {
+        let st = state.lock().unwrap();
+        (st.snapshot.pid, st.snapshot.process_name.clone())
+    };
+    if pid == 0 {
+        push_cmd_log(state, "No active target process to freeze.".to_string());
+        return;
+    }
+    thaw_target(active_freeze, state);
+    let guard = ProcessFreezeGuard::freeze(pid);
+    let count = guard.thread_count();
+    *active_freeze = Some((pid, guard));
+    *paused = true;
+    {
+        let mut st = state.lock().unwrap();
+        st.target_frozen = true;
+        st.snapshot.paused = true;
+        st.snapshot.status_message = Some(format!(
+            "FROZEN {pname} (PID {pid}, {count} threads suspended)"
+        ));
+        st.version += 1;
+    }
+    push_cmd_log(
+        state,
+        format!("Froze {pname} (PID {pid}): {count} threads suspended."),
+    );
+}
+
+fn refresh_memory_map_for_backend(backend: &ActiveBackend, state: &Arc<Mutex<SharedViewState>>) {
+    let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+        push_cmd_log(state, "No active process to map memory.".to_string());
+        return;
+    };
+    let mut cache = SymbolCache::new();
+    let regions = enumerate_memory_regions(handle.0, &mut cache, pid);
+    let count = regions.len();
+    let commit_mb: u64 = regions
+        .iter()
+        .filter(|r| r.state == "COMMIT")
+        .map(|r| r.size / (1024 * 1024))
+        .sum();
+    let mut st = state.lock().unwrap();
+    st.memory_regions = regions;
+    st.version += 1;
+    drop(st);
+    push_cmd_log(
+        state,
+        format!("Mapped {count} virtual regions ({commit_mb} MB committed) for PID {pid}."),
+    );
+}
+
+fn dump_region_for_backend(
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+    addr: u64,
+    len: usize,
+    out_path: Option<&str>,
+) {
+    let Some((pid, handle)) = open_readonly_handle_for_backend(backend, state) else {
+        push_cmd_log(state, "No active process to dump memory.".to_string());
+        return;
+    };
+    let pname = state.lock().unwrap().snapshot.process_name.clone();
+    match dump_memory_region(handle.0, pid, &pname, addr, len, out_path) {
+        Ok((saved, read_n)) => {
+            push_cmd_log(
+                state,
+                format!("Dumped {read_n} readable bytes from 0x{addr:016X} to {saved}"),
+            );
+        }
+        Err(e) => push_cmd_log(state, format!("Dump failed: {e}")),
+    }
+}
+
+fn write_bytes_for_backend(
+    backend: &ActiveBackend,
+    state: &Arc<Mutex<SharedViewState>>,
+    addr: u64,
+    bytes: &[u8],
+) {
+    let pid = match backend {
+        ActiveBackend::LiveSample { pid, .. } => *pid,
+        _ => state.lock().unwrap().snapshot.pid,
+    };
+    if pid == 0 {
+        push_cmd_log(state, "No active process to patch.".to_string());
+        return;
+    }
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if h.is_null() {
+        push_cmd_log(
+            state,
+            format!("Cannot open PID {pid} with write access (try Admin or unlocked target)."),
+        );
+        return;
+    }
+    let _g = SafeHandle(h);
+    match write_process_bytes_with_protect(h, addr, bytes) {
+        Ok(written) => push_cmd_log(state, format!("Wrote {written} bytes at 0x{addr:016X}.")),
+        Err(e) => push_cmd_log(state, format!("Memory write failed: {e}")),
+    }
+}
+
+fn capture_full_snapshot_cmd(state: &Arc<Mutex<SharedViewState>>, already_frozen: bool) {
+    let (pid, pname, syntax) = {
+        let st = state.lock().unwrap();
+        (st.snapshot.pid, st.snapshot.process_name.clone(), st.syntax)
+    };
+    if pid == 0 {
+        push_cmd_log(state, "No target process for full snapshot.".to_string());
+        return;
+    }
+    match capture_full_snapshot(pid, &pname, syntax, !already_frozen) {
+        Ok(snap) => {
+            let summary = format!(
+                "Snapshot captured: {} threads | {} regions ({} MB) | {} sockets | {} HWNDs{}",
+                snap.threads.len(),
+                snap.memory_regions.len(),
+                snap.total_committed_kb / 1024,
+                snap.sockets.len(),
+                snap.windows.len(),
+                snap.saved_json_path
+                    .as_deref()
+                    .map(|p| format!(" -> {p}"))
+                    .unwrap_or_default()
+            );
+            let mut st = state.lock().unwrap();
+            st.memory_regions = snap.memory_regions.clone();
+            st.modules = snap.modules.clone();
+            st.full_snapshot = Some(snap);
+            st.version += 1;
+            drop(st);
+            push_cmd_log(state, summary);
+        }
+        Err(e) => push_cmd_log(state, format!("Snapshot failed: {e}")),
+    }
+}
+
 fn resolve_addr_expr(
     expr: &AddrExpr,
     backend: &ActiveBackend,
@@ -1356,6 +1552,7 @@ fn handle_console_command(
     paused: &mut bool,
     step_once_live: &mut bool,
     disasm_override_addr: &mut Option<u64>,
+    active_freeze: &mut Option<(u32, ProcessFreezeGuard)>,
 ) {
     push_cmd_log(state, format!("> {raw}"));
     let parsed = match parse_command(raw) {
@@ -1616,6 +1813,67 @@ fn handle_console_command(
             if !exps.is_empty() {
                 push_cmd_log(state, exps.join("  "));
             }
+        }
+        ParsedCommand::ListMemoryMap(filter) => {
+            refresh_memory_map_for_backend(backend, state);
+            let f_low = filter.to_ascii_lowercase();
+            let preview: Vec<String> = state
+                .lock()
+                .unwrap()
+                .memory_regions
+                .iter()
+                .filter(|r| {
+                    f_low.is_empty()
+                        || r.protect.to_ascii_lowercase().contains(&f_low)
+                        || r.region_type.to_ascii_lowercase().contains(&f_low)
+                        || r.module
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&f_low)
+                })
+                .take(5)
+                .map(|r| {
+                    format!(
+                        "0x{:X}({}K,{},{})",
+                        r.base,
+                        r.size / 1024,
+                        r.protect,
+                        r.module.as_deref().unwrap_or(&r.region_type)
+                    )
+                })
+                .collect();
+            if !preview.is_empty() {
+                push_cmd_log(state, preview.join(" | "));
+            }
+        }
+        ParsedCommand::DumpRegionToFile { target, len, path } => {
+            match resolve_addr_expr(&target, backend, state) {
+                Ok((addr, _)) => {
+                    dump_region_for_backend(backend, state, addr, len, path.as_deref());
+                }
+                Err(e) => push_cmd_log(state, e),
+            }
+        }
+        ParsedCommand::WriteMemory { target, bytes } => {
+            match resolve_addr_expr(&target, backend, state) {
+                Ok((addr, _)) => {
+                    write_bytes_for_backend(backend, state, addr, &bytes);
+                }
+                Err(e) => push_cmd_log(state, e),
+            }
+        }
+        ParsedCommand::CaptureSnapshot => {
+            capture_full_snapshot_cmd(state, active_freeze.is_some());
+        }
+        ParsedCommand::FreezeTarget => {
+            freeze_current_target(active_freeze, state, paused);
+        }
+        ParsedCommand::ThawTarget => {
+            thaw_target(active_freeze, state);
+            *paused = false;
+            state.lock().unwrap().snapshot.paused = false;
+            push_cmd_log(state, "Thawed target process threads.".to_string());
         }
     }
 }

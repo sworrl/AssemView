@@ -1,15 +1,19 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, ReadProcessMemory, WriteProcessMemory,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-    PAGE_GUARD, PAGE_NOACCESS,
+    VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED,
+    MEM_PRIVATE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumDeviceDrivers, K32EnumProcessModulesEx, K32GetDeviceDriverBaseNameW,
@@ -17,7 +21,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     LIST_MODULES_64BIT, MODULEINFO,
 };
 
-use crate::model::{ExportEntry, MemoryHit, ModuleEntry, SearchQuery};
+use crate::model::{ExportEntry, MemoryHit, MemoryRegion, ModuleEntry, SearchQuery};
 use crate::win::wide_to_string;
 
 pub fn read_process_memory(handle: HANDLE, addr: u64, buf: &mut [u8]) -> usize {
@@ -343,13 +347,16 @@ impl SymbolCache {
     }
 }
 
-pub fn write_process_byte_with_protect(handle: HANDLE, addr: u64, byte: u8) -> Result<u8, String> {
+pub fn write_process_bytes_with_protect(
+    handle: HANDLE,
+    addr: u64,
+    bytes: &[u8],
+) -> Result<usize, String> {
     if handle.is_null() || addr == 0 {
         return Err("Invalid process handle or address".to_string());
     }
-    let mut orig = [0u8; 1];
-    if read_process_memory(handle, addr, &mut orig) != 1 {
-        return Err(format!("Cannot read memory at 0x{addr:X}"));
+    if bytes.is_empty() {
+        return Err("No bytes provided to write".to_string());
     }
 
     let mut old_prot: u32 = 0;
@@ -357,7 +364,7 @@ pub fn write_process_byte_with_protect(handle: HANDLE, addr: u64, byte: u8) -> R
         VirtualProtectEx(
             handle,
             addr as *const _,
-            1,
+            bytes.len(),
             PAGE_EXECUTE_READWRITE,
             &mut old_prot,
         )
@@ -369,32 +376,266 @@ pub fn write_process_byte_with_protect(handle: HANDLE, addr: u64, byte: u8) -> R
         ));
     }
 
-    let new_buf = [byte];
     let mut written: usize = 0;
     let write_ok = unsafe {
         WriteProcessMemory(
             handle,
             addr as *mut _,
-            new_buf.as_ptr() as *const _,
-            1,
+            bytes.as_ptr() as *const _,
+            bytes.len(),
             &mut written,
         )
     };
 
     let mut dummy_prot: u32 = 0;
     unsafe {
-        VirtualProtectEx(handle, addr as *const _, 1, old_prot, &mut dummy_prot);
-        FlushInstructionCache(handle, addr as *const _, 1);
+        VirtualProtectEx(
+            handle,
+            addr as *const _,
+            bytes.len(),
+            old_prot,
+            &mut dummy_prot,
+        );
+        FlushInstructionCache(handle, addr as *const _, bytes.len());
     }
 
-    if write_ok == 0 || written != 1 {
+    if write_ok == 0 || written == 0 {
         return Err(format!(
             "WriteProcessMemory(0x{addr:X}) failed (Win32 error {})",
             unsafe { GetLastError() }
         ));
     }
 
+    Ok(written)
+}
+
+pub fn write_process_byte_with_protect(handle: HANDLE, addr: u64, byte: u8) -> Result<u8, String> {
+    let mut orig = [0u8; 1];
+    if read_process_memory(handle, addr, &mut orig) != 1 {
+        return Err(format!("Cannot read memory at 0x{addr:X}"));
+    }
+    let _ = write_process_bytes_with_protect(handle, addr, &[byte])?;
     Ok(orig[0])
+}
+
+fn format_protect(p: u32) -> (String, bool, bool, bool) {
+    let guarded = (p & PAGE_GUARD) != 0;
+    let base = p & 0xFF;
+    let (label, r, w, x) = match base {
+        PAGE_NOACCESS => ("NOACCESS", false, false, false),
+        PAGE_READONLY => ("R", true, false, false),
+        PAGE_READWRITE => ("RW", true, true, false),
+        PAGE_WRITECOPY => ("WC", true, true, false),
+        PAGE_EXECUTE => ("X", false, false, true),
+        PAGE_EXECUTE_READ => ("RX", true, false, true),
+        PAGE_EXECUTE_READWRITE => ("RWX", true, true, true),
+        PAGE_EXECUTE_WRITECOPY => ("WCX", true, true, true),
+        _ => ("OTHER", false, false, false),
+    };
+    if guarded {
+        (format!("{label}+G"), false, false, false)
+    } else {
+        (label.to_string(), r, w, x)
+    }
+}
+
+pub fn enumerate_memory_regions(
+    handle: HANDLE,
+    sym_cache: &mut SymbolCache,
+    pid: u32,
+) -> Vec<MemoryRegion> {
+    if handle.is_null() {
+        return Vec::new();
+    }
+    let modules = sym_cache.list_modules(handle, pid);
+    let mut out = Vec::new();
+    let mut addr: u64 = 0x10000;
+    let max_addr: u64 = 0x0000_7FFF_FFFF_0000;
+
+    while addr < max_addr {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let res = unsafe {
+            VirtualQueryEx(
+                handle,
+                addr as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if res == 0 {
+            break;
+        }
+        let region_base = mbi.BaseAddress as u64;
+        let region_size = mbi.RegionSize as u64;
+        let next_addr = region_base.saturating_add(region_size.max(0x1000));
+
+        if mbi.State == MEM_COMMIT || mbi.State == MEM_RESERVE {
+            let state = if mbi.State == MEM_COMMIT {
+                "COMMIT"
+            } else {
+                "RESERVE"
+            }
+            .to_string();
+            let region_type = match mbi.Type {
+                MEM_IMAGE => "IMAGE",
+                MEM_MAPPED => "MAPPED",
+                MEM_PRIVATE => "PRIVATE",
+                _ => "OTHER",
+            }
+            .to_string();
+            let (protect, readable, writable, executable) = if mbi.State == MEM_COMMIT {
+                format_protect(mbi.Protect)
+            } else {
+                ("RESV".to_string(), false, false, false)
+            };
+            let module = modules
+                .iter()
+                .find(|m| region_base >= m.base && region_base < m.base.saturating_add(m.size))
+                .map(|m| m.name.clone());
+
+            out.push(MemoryRegion {
+                base: region_base,
+                size: region_size,
+                state,
+                region_type,
+                protect,
+                readable,
+                writable,
+                executable,
+                module,
+            });
+            if out.len() >= 8192 {
+                break;
+            }
+        }
+
+        if next_addr <= addr {
+            break;
+        }
+        addr = next_addr;
+    }
+
+    out
+}
+
+pub fn default_dumps_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Documents").join("AssemView").join("dumps")
+}
+
+pub fn default_snapshots_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Documents").join("AssemView").join("snapshots")
+}
+
+pub fn dump_memory_region(
+    handle: HANDLE,
+    pid: u32,
+    proc_name: &str,
+    base: u64,
+    len: usize,
+    out_path: Option<&str>,
+) -> Result<(String, usize), String> {
+    if handle.is_null() || base == 0 {
+        return Err("Invalid target handle or base address".to_string());
+    }
+    if len == 0 {
+        return Err("Dump length must be greater than 0".to_string());
+    }
+
+    let capped_len = len.min(64 * 1024 * 1024);
+    let mut out_bytes = Vec::with_capacity(capped_len);
+    let mut total_readable = 0usize;
+    let mut offset = 0usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    while offset < capped_len {
+        let want = (capped_len - offset).min(chunk.len());
+        chunk[..want].fill(0);
+        let n = read_process_memory(
+            handle,
+            base.saturating_add(offset as u64),
+            &mut chunk[..want],
+        );
+        total_readable += n;
+        out_bytes.extend_from_slice(&chunk[..want]);
+        offset += want;
+    }
+
+    if total_readable == 0 {
+        return Err(format!("No readable memory at 0x{base:X}"));
+    }
+
+    let path = match out_path {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        _ => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let safe_name: String = proc_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            default_dumps_dir().join(format!("{safe_name}_{pid}_0x{base:X}_{ts}.bin"))
+        }
+    };
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dump directory: {e}"))?;
+    }
+    std::fs::write(&path, &out_bytes).map_err(|e| format!("Failed to write dump: {e}"))?;
+
+    let meta_path = PathBuf::from(format!("{}.json", path.display()));
+    let meta = serde_json::json!({
+        "pid": pid,
+        "process_name": proc_name,
+        "base_addr": format!("0x{base:016X}"),
+        "requested_bytes": capped_len,
+        "readable_bytes": total_readable,
+        "bin_file": path.display().to_string(),
+    });
+    let _ = std::fs::write(
+        meta_path,
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    );
+
+    Ok((path.display().to_string(), total_readable))
+}
+
+pub fn read_pointer_chain(handle: HANDLE, base: u64, offsets: &[i64]) -> Result<u64, String> {
+    if handle.is_null() || base == 0 {
+        return Err("Invalid process handle or base address".to_string());
+    }
+    let mut cur = base;
+    for (idx, &off) in offsets.iter().enumerate() {
+        let mut buf = [0u8; 8];
+        let n = read_process_memory(handle, cur, &mut buf);
+        if n != 8 {
+            return Err(format!(
+                "Pointer chain read failed at hop {idx} (0x{cur:X})"
+            ));
+        }
+        let ptr = u64::from_le_bytes(buf);
+        cur = ptr.wrapping_add(off as u64);
+        if cur < 0x1000 {
+            return Err(format!(
+                "Null/invalid pointer at hop {idx}: 0x{ptr:X} + {off}"
+            ));
+        }
+    }
+    Ok(cur)
 }
 
 pub fn search_process_memory(
@@ -975,5 +1216,25 @@ mod tests {
         );
         let _ = marker[0];
         assert!(!hits.is_empty());
+
+        let regions = enumerate_memory_regions(handle, &mut cache, pid);
+        assert!(!regions.is_empty());
+        assert!(regions.iter().any(|r| r.executable && r.module.is_some()));
+
+        let target_val: u64 = 0x1122_3344_5566_7788;
+        let ptr_to_val: u64 = &target_val as *const u64 as u64;
+        let ptr_base: u64 = &ptr_to_val as *const u64 as u64;
+        let resolved = read_pointer_chain(handle, ptr_base, &[0]).expect("chain resolve");
+        assert_eq!(resolved, ptr_to_val);
+
+        let dump_path = std::env::temp_dir().join("assemview_test_dump.bin");
+        let dump_str = dump_path.display().to_string();
+        let (saved, read_n) =
+            dump_memory_region(handle, pid, "self_test", ptr_to_val, 8, Some(&dump_str))
+                .expect("dump_memory_region should succeed");
+        assert_eq!(read_n, 8);
+        assert_eq!(std::fs::read(&saved).unwrap().len(), 8);
+        let _ = std::fs::remove_file(&saved);
+        let _ = std::fs::remove_file(format!("{saved}.json"));
     }
 }
