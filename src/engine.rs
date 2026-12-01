@@ -16,6 +16,7 @@ use crate::model::{
     CaptureMode, CpuSnapshot, DecodedInsn, EngineCommand, Registers, SharedViewState, StackSlot,
     SyntaxMode, TraceEntry,
 };
+use crate::recording::{default_recording_path, RecordHeader, RecordedFrame, TraceWriter};
 use crate::win::debugger::{run_debugger_loop, DebugFrame, DebugTarget, StepControl};
 use crate::win::etw::EtwSession;
 use crate::win::memory::{read_process_memory, KernelSymbolCache, SymbolCache};
@@ -153,6 +154,7 @@ fn engine_loop(
     let mut seq_counter: u64 = 0;
     let mut sample_window_start = Instant::now();
     let mut sample_window_count = 0u32;
+    let recorder: Arc<Mutex<Option<TraceWriter>>> = Arc::new(Mutex::new(None));
 
     // Initial process list
     let procs = tracker.enumerate_processes();
@@ -167,7 +169,14 @@ fn engine_loop(
             if let Some(best) = tracker.find_best_target() {
                 start_live_sample(best.pid, best.name, &mut backend, &state);
             } else {
-                start_demo(false, &mut backend, &mut demo_child, &state, &mut tracker);
+                start_demo(
+                    false,
+                    &mut backend,
+                    &mut demo_child,
+                    &state,
+                    &mut tracker,
+                    &recorder,
+                );
             }
         }
         InitialTarget::Pid(pid) => {
@@ -206,6 +215,7 @@ fn engine_loop(
                 &mut demo_child,
                 &state,
                 &mut tracker,
+                &recorder,
             );
         }
         InitialTarget::Demo { single_step } => {
@@ -215,6 +225,7 @@ fn engine_loop(
                 &mut demo_child,
                 &state,
                 &mut tracker,
+                &recorder,
             );
         }
         InitialTarget::SystemEtw => {
@@ -230,9 +241,69 @@ fn engine_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 EngineCommand::Shutdown => {
+                    if let Some(mut w) = recorder.lock().unwrap().take() {
+                        w.flush();
+                    }
                     backend.stop();
                     kill_child(&mut demo_child);
                     return;
+                }
+                EngineCommand::StartRecording(opt_path) => {
+                    let (target_proc, target_pid, mode_badge, syntax, cores) = {
+                        let st = state.lock().unwrap();
+                        (
+                            st.snapshot.process_name.clone(),
+                            st.snapshot.pid,
+                            st.snapshot.mode.badge().to_string(),
+                            st.syntax,
+                            st.logical_cores,
+                        )
+                    };
+                    let out_path = opt_path
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| default_recording_path(&target_proc));
+                    let header = RecordHeader {
+                        format_version: 1,
+                        app_version: env!("CARGO_PKG_VERSION").to_string(),
+                        created_ms: now_ms(),
+                        target_process: target_proc,
+                        target_pid,
+                        capture_mode: mode_badge,
+                        syntax,
+                        logical_cores: cores,
+                    };
+                    match TraceWriter::create(&out_path, &header) {
+                        Ok(writer) => {
+                            let path_str = writer.path.to_string_lossy().into_owned();
+                            *recorder.lock().unwrap() = Some(writer);
+                            let mut st = state.lock().unwrap();
+                            st.recording_path = Some(path_str.clone());
+                            st.recording_frames = 0;
+                            st.recording_started_ms = Some(now_ms());
+                            st.snapshot.error_message = None;
+                            st.snapshot.status_message =
+                                Some(format!("Recording trace to {path_str}"));
+                            st.version += 1;
+                        }
+                        Err(e) => set_error(&state, e),
+                    }
+                }
+                EngineCommand::StopRecording => {
+                    let mut saved_info = None;
+                    if let Some(mut w) = recorder.lock().unwrap().take() {
+                        w.flush();
+                        saved_info =
+                            Some((w.path.to_string_lossy().into_owned(), w.frames_written()));
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.recording_path = None;
+                    st.recording_started_ms = None;
+                    if let Some((path_str, count)) = saved_info {
+                        st.recording_frames = count;
+                        st.snapshot.status_message =
+                            Some(format!("Saved {count} frames to {path_str}"));
+                    }
+                    st.version += 1;
                 }
                 EngineCommand::RefreshProcesses => {
                     let list = tracker.enumerate_processes();
@@ -304,7 +375,7 @@ fn engine_loop(
                 EngineCommand::AttachStep(pid, name) => {
                     kill_child(&mut demo_child);
                     paused = false;
-                    start_attach_step(pid, name, paused, &mut backend, &state);
+                    start_attach_step(pid, name, paused, &mut backend, &state, &recorder);
                 }
                 EngineCommand::LaunchProgram {
                     path,
@@ -322,6 +393,7 @@ fn engine_loop(
                         &mut demo_child,
                         &state,
                         &mut tracker,
+                        &recorder,
                     );
                 }
                 EngineCommand::LaunchDemo { single_step } => {
@@ -333,6 +405,7 @@ fn engine_loop(
                         &mut demo_child,
                         &state,
                         &mut tracker,
+                        &recorder,
                     );
                 }
                 EngineCommand::StartSystemEtw => {
@@ -382,6 +455,7 @@ fn engine_loop(
                                 );
                                 publish_snapshot(
                                     &state,
+                                    &recorder,
                                     &mut seq_counter,
                                     CaptureMode::LiveSample {
                                         pid: *pid,
@@ -506,6 +580,7 @@ fn engine_loop(
                         synth_regs.rip = ev.rip;
                         publish_snapshot(
                             &state,
+                            &recorder,
                             &mut seq_counter,
                             CaptureMode::SystemEtw,
                             paused,
@@ -567,6 +642,7 @@ fn update_sps(
 #[allow(clippy::too_many_arguments)]
 fn publish_snapshot(
     state: &Arc<Mutex<SharedViewState>>,
+    recorder: &Arc<Mutex<Option<TraceWriter>>>,
     seq_counter: &mut u64,
     mode: CaptureMode,
     paused: bool,
@@ -583,9 +659,35 @@ fn publish_snapshot(
     samples_per_sec: f32,
     status_message: Option<String>,
 ) {
+    let ts_ms = now_ms();
+    let mut recorded_count: Option<u64> = None;
+    if let Ok(mut rec_guard) = recorder.lock() {
+        if let Some(writer) = rec_guard.as_mut() {
+            let rf = RecordedFrame {
+                index: 0,
+                timestamp_ms: ts_ms,
+                pid,
+                tid,
+                process_name: process_name.clone(),
+                core,
+                current_symbol: current_symbol.clone(),
+                regs: Some(regs.clone()),
+                disasm: disasm.clone(),
+                branch_arcs: branch_arcs.clone(),
+                stack: stack.clone(),
+            };
+            if let Ok(cnt) = writer.write_frame(&rf) {
+                recorded_count = Some(cnt);
+            }
+        }
+    }
+
     let mut st = state.lock().unwrap();
     let prev_regs = st.snapshot.regs.clone();
     let total_samples = st.snapshot.total_samples.saturating_add(1);
+    if let Some(cnt) = recorded_count {
+        st.recording_frames = cnt;
+    }
 
     if let Some(rip_insn) = disasm.iter().find(|i| i.is_rip).or_else(|| disasm.first()) {
         let can_coalesce = st
@@ -619,7 +721,7 @@ fn publish_snapshot(
     st.snapshot = CpuSnapshot {
         mode,
         paused,
-        timestamp_ms: now_ms(),
+        timestamp_ms: ts_ms,
         pid,
         tid,
         process_name,
@@ -701,6 +803,7 @@ fn start_attach_step(
     paused: bool,
     backend: &mut ActiveBackend,
     state: &Arc<Mutex<SharedViewState>>,
+    recorder: &Arc<Mutex<Option<TraceWriter>>>,
 ) {
     backend.stop();
     spawn_debugger_backend(
@@ -708,6 +811,7 @@ fn start_attach_step(
         paused,
         backend,
         state,
+        recorder,
     );
 }
 
@@ -721,6 +825,7 @@ fn start_launch(
     demo_child: &mut Option<Child>,
     state: &Arc<Mutex<SharedViewState>>,
     _tracker: &mut ProcessTracker,
+    recorder: &Arc<Mutex<Option<TraceWriter>>>,
 ) {
     backend.stop();
     if single_step {
@@ -729,6 +834,7 @@ fn start_launch(
             paused,
             backend,
             state,
+            recorder,
         );
     } else {
         let mut cmd = Command::new(&path);
@@ -761,6 +867,7 @@ fn start_demo(
     demo_child: &mut Option<Child>,
     state: &Arc<Mutex<SharedViewState>>,
     tracker: &mut ProcessTracker,
+    recorder: &Arc<Mutex<Option<TraceWriter>>>,
 ) {
     let Ok(exe) = std::env::current_exe() else {
         set_error(
@@ -778,6 +885,7 @@ fn start_demo(
         demo_child,
         state,
         tracker,
+        recorder,
     );
 }
 
@@ -822,6 +930,7 @@ fn spawn_debugger_backend(
     paused: bool,
     backend: &mut ActiveBackend,
     state: &Arc<Mutex<SharedViewState>>,
+    recorder: &Arc<Mutex<Option<TraceWriter>>>,
 ) {
     let (rate_hz, syntax) = {
         let st = state.lock().unwrap();
@@ -831,6 +940,7 @@ fn spawn_debugger_backend(
     let ctrl_thread = Arc::clone(&control);
     let state_frames = Arc::clone(state);
     let state_status = Arc::clone(state);
+    let rec_frames = Arc::clone(recorder);
 
     let thread = std::thread::Builder::new()
         .name("win32-debugger".to_string())
@@ -843,6 +953,7 @@ fn spawn_debugger_backend(
                     let is_paused = state_frames.lock().unwrap().snapshot.paused;
                     publish_snapshot(
                         &state_frames,
+                        &rec_frames,
                         &mut seq,
                         frame.mode,
                         is_paused,

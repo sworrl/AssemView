@@ -4,6 +4,7 @@ pub mod engine;
 pub mod explain;
 pub mod gui;
 pub mod model;
+pub mod recording;
 pub mod theme;
 pub mod tui;
 pub mod win;
@@ -11,7 +12,8 @@ pub mod win;
 use clap::{Parser, ValueEnum};
 
 use crate::engine::{spawn_engine, InitialTarget};
-use crate::model::{SyntaxMode, ThemeId};
+use crate::model::{EngineCommand, SyntaxMode, ThemeId};
+use crate::recording::load_recording;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliSyntax {
@@ -32,6 +34,7 @@ impl From<CliSyntax> for SyntaxMode {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliTheme {
+    Corset,
     Tokyo,
     Catppuccin,
     Gruvbox,
@@ -42,6 +45,7 @@ enum CliTheme {
 impl From<CliTheme> for ThemeId {
     fn from(t: CliTheme) -> Self {
         match t {
+            CliTheme::Corset => ThemeId::CorsetObsidian,
             CliTheme::Tokyo => ThemeId::TokyoNight,
             CliTheme::Catppuccin => ThemeId::CatppuccinMocha,
             CliTheme::Gruvbox => ThemeId::GruvboxDark,
@@ -99,12 +103,24 @@ struct Cli {
     syntax: CliSyntax,
 
     /// Color theme
-    #[arg(long, value_enum, default_value_t = CliTheme::Tokyo)]
+    #[arg(long, value_enum, default_value_t = CliTheme::Corset)]
     theme: CliTheme,
 
     /// Refresh/step rate in Hz (0.5 to 60.0)
     #[arg(long, default_value_t = 10.0)]
     rate: f32,
+
+    /// Start recording captured frames immediately to a .asv trace file
+    #[arg(long)]
+    record: Option<String>,
+
+    /// Open a saved .asv recording file directly in Replay Viewer mode
+    #[arg(long)]
+    open: Option<String>,
+
+    /// Hidden internal flag used for automated OpenGL framebuffer screenshot capture
+    #[arg(long, hide = true)]
+    screenshot: Option<String>,
 
     /// Hidden internal flag used when spawning the built-in demo workload
     #[arg(long, hide = true)]
@@ -147,12 +163,31 @@ pub fn run_app(is_gui_binary: bool) {
 
     let syntax: SyntaxMode = cli.syntax.into();
     let theme_id: ThemeId = cli.theme.into();
+    let initial_recording = match cli.open {
+        Some(path) => match load_recording(std::path::Path::new(&path)) {
+            Ok(rec) => Some(rec),
+            Err(e) => {
+                eprintln!("AssemView error opening {path}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     let engine = spawn_engine(initial, syntax, cli.rate);
+    if let Some(rec_path) = cli.record {
+        engine.send(EngineCommand::StartRecording(Some(rec_path)));
+    }
 
     let res = if use_tui {
-        tui::run_tui(engine, theme_id)
+        tui::run_tui(engine, theme_id, initial_recording)
     } else {
-        gui::run_gui(engine, theme_id)
+        gui::run_gui(
+            engine,
+            theme_id,
+            initial_recording,
+            cli.screenshot.map(std::path::PathBuf::from),
+        )
     };
 
     if let Err(err) = res {

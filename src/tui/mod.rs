@@ -1,5 +1,5 @@
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -19,6 +19,7 @@ use crate::model::{
     CaptureMode, CpuSnapshot, DecodedInsn, EngineCommand, ProcessInfo, SyntaxMode, ThemeId,
     TraceEntry, ViewTab,
 };
+use crate::recording::LoadedRecording;
 use crate::theme::Theme;
 
 struct TerminalGuard {
@@ -44,7 +45,11 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), String> {
+pub fn run_tui(
+    engine: EngineHandle,
+    initial_theme: ThemeId,
+    initial_recording: Option<LoadedRecording>,
+) -> Result<(), String> {
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -53,10 +58,15 @@ pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), Strin
     }));
 
     let mut guard = TerminalGuard::new().map_err(|e| format!("Failed to init terminal: {e}"))?;
+    let initial_tab = if initial_recording.is_some() {
+        ViewTab::Replay
+    } else {
+        ViewTab::Disassembly
+    };
     let mut app = TuiApp {
         engine,
         theme_id: initial_theme,
-        view_tab: ViewTab::Disassembly,
+        view_tab: initial_tab,
         show_hex: true,
         show_english: true,
         selected_row: 0,
@@ -64,10 +74,24 @@ pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), Strin
         show_help: false,
         proc_filter: String::new(),
         proc_cursor: 0,
+        loaded_rec: initial_recording,
+        replay_idx: 0,
+        replay_playing: false,
+        replay_last_step: Instant::now(),
     };
 
     loop {
-        let (snapshot, stream, processes, syntax, rate_hz, is_admin, logical_cores) = {
+        let (
+            live_snapshot,
+            stream,
+            processes,
+            syntax,
+            rate_hz,
+            is_admin,
+            logical_cores,
+            recording_frames,
+            is_recording,
+        ) = {
             let st = app.engine.state.lock().unwrap();
             (
                 st.snapshot.clone(),
@@ -77,7 +101,29 @@ pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), Strin
                 st.rate_hz,
                 st.is_admin,
                 st.logical_cores,
+                st.recording_frames,
+                st.recording_path.is_some(),
             )
+        };
+
+        if app.view_tab == ViewTab::Replay && app.replay_playing {
+            if let Some(rec) = &app.loaded_rec {
+                let dur = Duration::from_secs_f32((1.0 / rate_hz.max(0.5)).min(2.0));
+                if app.replay_last_step.elapsed() >= dur {
+                    app.replay_last_step = Instant::now();
+                    if app.replay_idx + 1 < rec.frames.len() {
+                        app.replay_idx += 1;
+                    } else {
+                        app.replay_playing = false;
+                    }
+                }
+            }
+        }
+
+        let snapshot = if app.view_tab == ViewTab::Replay {
+            app.build_replay_snapshot(&live_snapshot)
+        } else {
+            live_snapshot
         };
 
         let theme = Theme::for_id(app.theme_id);
@@ -93,6 +139,8 @@ pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), Strin
                     rate_hz,
                     is_admin,
                     logical_cores,
+                    is_recording,
+                    recording_frames,
                     &theme,
                 );
             })
@@ -106,7 +154,7 @@ pub fn run_tui(engine: EngineHandle, initial_theme: ThemeId) -> Result<(), Strin
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                     break;
                 }
-                if app.handle_key(key.code, &processes, syntax, rate_hz) {
+                if app.handle_key(key.code, &processes, syntax, rate_hz, is_recording) {
                     break;
                 }
             }
@@ -127,9 +175,56 @@ struct TuiApp {
     show_help: bool,
     proc_filter: String,
     proc_cursor: usize,
+    loaded_rec: Option<LoadedRecording>,
+    replay_idx: usize,
+    replay_playing: bool,
+    replay_last_step: Instant,
 }
 
 impl TuiApp {
+    fn build_replay_snapshot(&self, fallback: &CpuSnapshot) -> CpuSnapshot {
+        let Some(rec) = &self.loaded_rec else {
+            return fallback.clone();
+        };
+        let Some(frame) = rec.frames.get(self.replay_idx) else {
+            return fallback.clone();
+        };
+        let prev_regs = if self.replay_idx > 0 {
+            rec.frames[self.replay_idx - 1].regs.clone()
+        } else {
+            None
+        };
+        CpuSnapshot {
+            mode: CaptureMode::SingleStep {
+                pid: frame.pid,
+                process_name: frame.process_name.clone(),
+                launched: false,
+            },
+            paused: !self.replay_playing,
+            timestamp_ms: frame.timestamp_ms,
+            pid: frame.pid,
+            tid: frame.tid,
+            process_name: frame.process_name.clone(),
+            core: frame.core,
+            current_symbol: frame.current_symbol.clone(),
+            regs: frame.regs.clone(),
+            prev_regs,
+            disasm: frame.disasm.clone(),
+            branch_arcs: frame.branch_arcs.clone(),
+            stack: frame.stack.clone(),
+            core_hits: Vec::new(),
+            samples_per_sec: 0.0,
+            total_samples: rec.frames.len() as u64,
+            status_message: Some(format!(
+                "REPLAY {}/{} | {}",
+                self.replay_idx + 1,
+                rec.frames.len(),
+                rec.path
+            )),
+            error_message: None,
+        }
+    }
+
     /// Returns true if the user requested to quit.
     fn handle_key(
         &mut self,
@@ -137,6 +232,7 @@ impl TuiApp {
         processes: &[ProcessInfo],
         syntax: SyntaxMode,
         rate_hz: f32,
+        is_recording: bool,
     ) -> bool {
         if self.show_help {
             if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
@@ -193,8 +289,54 @@ impl TuiApp {
 
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
-            KeyCode::Char(' ') => self.engine.send(EngineCommand::TogglePause),
-            KeyCode::Char('n') | KeyCode::Char('N') => self.engine.send(EngineCommand::StepOnce),
+            KeyCode::Char(' ') => {
+                if self.view_tab == ViewTab::Replay {
+                    self.replay_playing = !self.replay_playing;
+                    self.replay_last_step = Instant::now();
+                } else {
+                    self.engine.send(EngineCommand::TogglePause);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if self.view_tab == ViewTab::Replay {
+                    if let Some(rec) = &self.loaded_rec {
+                        if self.replay_idx + 1 < rec.frames.len() {
+                            self.replay_idx += 1;
+                        }
+                    }
+                } else {
+                    self.engine.send(EngineCommand::StepOnce);
+                }
+            }
+            KeyCode::Left | KeyCode::Char(',') if self.view_tab == ViewTab::Replay => {
+                self.replay_playing = false;
+                self.replay_idx = self.replay_idx.saturating_sub(1);
+            }
+            KeyCode::Right | KeyCode::Char('.') if self.view_tab == ViewTab::Replay => {
+                self.replay_playing = false;
+                if let Some(rec) = &self.loaded_rec {
+                    if self.replay_idx + 1 < rec.frames.len() {
+                        self.replay_idx += 1;
+                    }
+                }
+            }
+            KeyCode::Home if self.view_tab == ViewTab::Replay => {
+                self.replay_playing = false;
+                self.replay_idx = 0;
+            }
+            KeyCode::End if self.view_tab == ViewTab::Replay => {
+                self.replay_playing = false;
+                if let Some(rec) = &self.loaded_rec {
+                    self.replay_idx = rec.frames.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if is_recording {
+                    self.engine.send(EngineCommand::StopRecording);
+                } else {
+                    self.engine.send(EngineCommand::StartRecording(None));
+                }
+            }
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 self.show_process_picker = true;
                 self.proc_filter.clear();
@@ -260,6 +402,8 @@ impl TuiApp {
         rate_hz: f32,
         is_admin: bool,
         logical_cores: usize,
+        is_recording: bool,
+        recording_frames: u64,
         theme: &Theme,
     ) {
         let size = f.area();
@@ -283,6 +427,8 @@ impl TuiApp {
             rate_hz,
             is_admin,
             logical_cores,
+            is_recording,
+            recording_frames,
             theme,
         );
 
@@ -306,7 +452,9 @@ impl TuiApp {
         };
 
         match self.view_tab {
-            ViewTab::Disassembly => self.render_disasm(f, code_area, snapshot, theme),
+            ViewTab::Disassembly | ViewTab::Replay => {
+                self.render_disasm(f, code_area, snapshot, theme)
+            }
             ViewTab::Stream => self.render_stream(f, code_area, stream, theme),
         }
 
@@ -319,7 +467,7 @@ impl TuiApp {
         self.render_stack(f, right_rows[1], snapshot, theme);
 
         let selected_insn = match self.view_tab {
-            ViewTab::Disassembly => snapshot
+            ViewTab::Disassembly | ViewTab::Replay => snapshot
                 .disasm
                 .get(
                     self.selected_row
@@ -348,9 +496,13 @@ impl TuiApp {
         rate_hz: f32,
         is_admin: bool,
         logical_cores: usize,
+        is_recording: bool,
+        recording_frames: u64,
         theme: &Theme,
     ) {
-        let (badge, badge_rgb) = if snapshot.paused {
+        let (badge, badge_rgb) = if self.view_tab == ViewTab::Replay {
+            (" REPLAY ", theme.changed_highlight)
+        } else if snapshot.paused {
             (" PAUSED ", theme.badge_paused)
         } else {
             match &snapshot.mode {
@@ -358,6 +510,12 @@ impl TuiApp {
                 CaptureMode::SingleStep { .. } => (" SINGLE-STEP ", theme.badge_step),
                 CaptureMode::SystemEtw => (" ALL-CORES ETW ", theme.badge_etw),
             }
+        };
+
+        let rec_txt = if is_recording {
+            format!(" | REC {recording_frames}")
+        } else {
+            String::new()
         };
 
         let core_txt = snapshot
@@ -391,14 +549,19 @@ impl TuiApp {
             Span::styled(sym_txt, Style::default().fg(theme.symbol.to_ratatui())),
             Span::styled(
                 format!(
-                    " | {} | {:.1}Hz | {} | {} | {:.0} samp/s",
+                    " | {} | {:.1}Hz | {} | {} | {:.0} samp/s{}",
                     syntax.label(),
                     rate_hz,
                     self.theme_id.label(),
                     if is_admin { "Admin" } else { "User" },
-                    snapshot.samples_per_sec
+                    snapshot.samples_per_sec,
+                    rec_txt
                 ),
-                Style::default().fg(theme.text_muted.to_ratatui()),
+                Style::default().fg(if is_recording {
+                    theme.rec_red.to_ratatui()
+                } else {
+                    theme.text_muted.to_ratatui()
+                }),
             ),
         ]);
 
@@ -815,7 +978,7 @@ impl TuiApp {
         };
 
         let keys_line = Line::from(Span::styled(
-            "[Space] Pause  [N] Step  [P] Processes  [D] Demo Step  [E] ETW(Admin)  [V] Disasm/Stream  [S] Syntax  [T] Theme  [H] Hex  [X] English  [+/-] Rate  [?] Help  [Q] Quit",
+            "[Space] Pause  [N] Step  [R] Rec  [P] Processes  [D] Demo Step  [E] ETW(Admin)  [V] View  [S] Syntax  [T] Theme  [H] Hex  [X] English  [+/-] Rate  [Q] Quit",
             Style::default().fg(theme.text_primary.to_ratatui()),
         ));
 

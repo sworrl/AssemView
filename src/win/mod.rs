@@ -7,6 +7,7 @@ pub mod sampler;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LUID};
@@ -21,6 +22,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -221,4 +226,82 @@ pub fn build_excluded_pids() -> HashSet<u32> {
     }
 
     excluded
+}
+
+pub fn open_recording_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let filter: Vec<u16> = "AssemView Trace (*.asv)\0*.asv\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("Open AssemView Trace Recording");
+    let init_dir_w = initial_dir.map(|p| to_wide(&p.to_string_lossy()));
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    if let Some(ref d) = init_dir_w {
+        ofn.lpstrInitialDir = d.as_ptr();
+    }
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let s = wide_to_string(&file_buf);
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+pub fn save_recording_dialog(
+    initial_dir: Option<&Path>,
+    default_name: &str,
+    text_export: bool,
+) -> Option<PathBuf> {
+    let filter: Vec<u16> = if text_export {
+        "Text / Assembly Report (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    } else {
+        "AssemView Trace (*.asv)\0*.asv\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    };
+    let def_ext = to_wide(if text_export { "txt" } else { "asv" });
+    let title = to_wide(if text_export {
+        "Export Trace as Text"
+    } else {
+        "Record CPU Trace To File"
+    });
+    let init_dir_w = initial_dir.map(|p| to_wide(&p.to_string_lossy()));
+
+    let mut file_buf = vec![0u16; 1024];
+    let def_w = to_wide(default_name);
+    let ncopy = def_w.len().min(file_buf.len());
+    file_buf[..ncopy].copy_from_slice(&def_w[..ncopy]);
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    if let Some(ref d) = init_dir_w {
+        ofn.lpstrInitialDir = d.as_ptr();
+    }
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok != 0 {
+        let s = wide_to_string(&file_buf);
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
 }

@@ -42,6 +42,20 @@ assemview --system
 
 ## Reading the Interface
 
+### Bespoke Corset Obsidian Workstation Layout
+
+- **Custom Titlebar:** Drag anywhere on the top bar to move the window, double-click to maximize, and view live telemetry capsules (target process, logical core count, sample rate, and active recording or replay status).
+- **Left Command Rail:** One-click `Record Trace (R)`, `Load .asv (O)`, `Recent`, and `Launch (L)` buttons at the top, navigation pills (`Live Disassembly`, `Execution Stream`, `Replay Viewer`, `Demo Single-Step`, `All-Cores ETW`), and the live **Process Explorer** below. Click any `Ready` process in the list to watch it live immediately, or click `Step` on a row to attach in single-step mode.
+- **Center Workspace:** Displays the context header card, optional recording or replay scrubber bar, colored disassembly or execution stream, and bottom instruction inspector.
+- **Right Telemetry Dock:** Shows live `CPU Registers`, `RFLAGS` badges, collapsible `XMM0..XMM7`, and `Live Stack (RSP)`.
+
+## Recording and Replay (`.asv`)
+
+1. **Record a live trace:** Click `Record Trace (R)` (or press `R` in GUI or TUI) to stream every captured frame (registers, stack slots, branch arcs, and decoded instructions) to an NDJSON `.asv` file under `%USERPROFILE%\Documents\AssemView\recordings\`.
+2. **Load and inspect a saved file:** Click `Load .asv (O)` or `Recent`, drag and drop any `.asv` file onto the window, or pass `--open path\to\trace.asv` from the command line.
+3. **Scrub and search:** Use the timeline slider, `|<`, `<`, `Play/Pause`, `>`, `>|`, or `Left`/`Right` arrows to step forward and backward through recorded frames. Register diffs highlight between adjacent recorded frames just like live stepping. Type an instruction or symbol in `Find Next` to jump straight to matching frames.
+4. **Export readable text:** Click `Export .txt` in the Replay bar to save an assembly + plain-English + register dump report.
+
 ### Left Pane: Code View
 
 Switch between two tabs with `V` or the tab buttons:

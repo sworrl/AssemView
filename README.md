@@ -8,15 +8,20 @@ AssemView lets you watch real x86-64 instructions running on your CPU in color, 
 
 It ships with both a native desktop GUI (`assemview-gui.exe`, zero console window) and a CLI / 24-bit TrueColor terminal UI (`assemview.exe` with `eframe`/`egui` and `ratatui`).
 
+<div align="center">
+  <img src="assets/screenshots/assemview-gui.png" alt="AssemView Corset Obsidian live CPU assembly viewer" width="960" />
+</div>
+
 ## Features
 
-- **Native GUI and TrueColor TUI:** Run the desktop window by default or pass `--tui` for Windows Terminal.
+- **Corset Obsidian workstation UI + TrueColor TUI:** Frameless custom titlebar, left command rail with an always-visible live Process Explorer, center code canvas, and right register/stack dock. Pass `--tui` for Windows Terminal.
 - **Plain-English translation column:** Every decoded instruction gets a readable explanation next to it (`xor eax, eax` becomes `Zero out EAX`, `sub rsp, 0x28` becomes `Reserve 0x28 (40) bytes on stack`, `jne` explains the exact flags).
+- **Record and replay traces (`.asv`):** Press `R` (or click `Record Trace`) to save live registers, disassembly, and stack snapshots to `.asv` NDJSON files. Load recordings via `Load .asv (O)`, drag-and-drop, `Recent`, or `--open <FILE>`, scrub frame by frame, search instructions/symbols, and export readable `.txt` reports.
 - **Three capture modes:**
   - **Live Process Sample (default, no Admin needed):** Attaches to the busiest accessible process or a target `--pid` / `--process` and samples `RIP`, registers, stack, and surrounding instructions at 0.5 to 60 Hz.
   - **True Single-Step Debug (`--step` or `D` / `L`):** Uses the Win32 debug loop and `EFlags` Trap Flag to step one instruction at a time and watch each register and stack slot change.
   - **All-Cores ETW Hardware Sampler (`--system` or `E`, requires Admin):** Uses Windows ETW `SampledProfile` across all logical cores and resolves both user-mode exports and kernel driver images (`ntoskrnl.exe`, `.sys` files).
-- **Syntax and color themes:** Switch between Intel, AT&T, and NASM syntax on the fly, and cycle five color themes (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord`, `High Contrast`).
+- **Syntax and color themes:** Switch between Intel, AT&T, and NASM syntax on the fly, and cycle six color themes (`Corset Obsidian`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord`, `High Contrast`).
 - **Live register and stack diffs:** General-purpose registers (`RAX`..`R15`, `RIP`), decoded `RFLAGS` badges, collapsible `XMM0..XMM7` lanes, and `[RSP+offset]` stack slots highlight in yellow whenever a value changes.
 
 ## Install
@@ -68,6 +73,10 @@ assemview --tui
 # Built-in x86-64 demo workload in instruction-by-instruction single-step mode
 assemview --demo --step
 
+# Record a trace to file or open a saved .asv recording in Replay Viewer
+assemview --demo --step --record trace.asv
+assemview --open trace.asv
+
 # Watch a specific process by name or PID
 assemview --process notepad.exe
 assemview --pid 1234
@@ -108,16 +117,21 @@ assemview --system
 | `--demo` | off | Watch the built-in x86-64 demo workload |
 | `--system` | off | Start in Admin all-cores ETW sampling mode |
 | `--syntax <MODE>` | `intel` | `intel`, `att`, or `nasm` |
-| `--theme <THEME>` | `tokyo` | `tokyo`, `catppuccin`, `gruvbox`, `nord`, or `contrast` |
+| `--theme <THEME>` | `corset` | `corset`, `tokyo`, `catppuccin`, `gruvbox`, `nord`, or `contrast` |
 | `--rate <HZ>` | `10.0` | Sampling or stepping rate from `0.5` to `60.0` Hz |
+| `--record <PATH>` | none | Start recording frames to a `.asv` trace file immediately |
+| `--open <PATH>` | none | Open a saved `.asv` trace directly in Replay Viewer mode |
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
-| `Space` | Pause / Resume capture |
-| `N` | Step one instruction (Step mode) or sample once (Live/ETW mode) |
-| `P` | Open Process Picker (`Enter` watches live, `Shift+S` attaches in single-step in TUI) |
+| `Space` | Pause / Resume capture (or Play / Pause in Replay mode) |
+| `N` | Step one instruction (Step mode / Replay) or sample once (Live/ETW) |
+| `R` | Start / Stop recording to a `.asv` file |
+| `O` | Open `.asv` recording via native Windows file dialog (GUI) |
+| `Left` / `Right` | Scrub previous / next recorded frame in Replay Viewer |
+| `P` | Toggle Process Explorer (GUI) or open Process Picker (TUI) |
 | `L` | Open Launch Program dialog (GUI) |
 | `D` | Launch built-in demo workload in single-step mode |
 | `E` | Toggle All-Cores ETW hardware sampler (Admin) |

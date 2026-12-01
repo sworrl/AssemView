@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyntaxMode {
     Intel,
     Att,
@@ -27,6 +29,7 @@ impl SyntaxMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeId {
+    CorsetObsidian,
     TokyoNight,
     CatppuccinMocha,
     GruvboxDark,
@@ -37,6 +40,7 @@ pub enum ThemeId {
 impl ThemeId {
     pub fn label(self) -> &'static str {
         match self {
+            ThemeId::CorsetObsidian => "Corset Obsidian",
             ThemeId::TokyoNight => "Tokyo Night",
             ThemeId::CatppuccinMocha => "Catppuccin Mocha",
             ThemeId::GruvboxDark => "Gruvbox Dark",
@@ -47,17 +51,19 @@ impl ThemeId {
 
     pub fn cycle(self) -> Self {
         match self {
+            ThemeId::CorsetObsidian => ThemeId::TokyoNight,
             ThemeId::TokyoNight => ThemeId::CatppuccinMocha,
             ThemeId::CatppuccinMocha => ThemeId::GruvboxDark,
             ThemeId::GruvboxDark => ThemeId::Nord,
             ThemeId::Nord => ThemeId::HighContrast,
-            ThemeId::HighContrast => ThemeId::TokyoNight,
+            ThemeId::HighContrast => ThemeId::CorsetObsidian,
         }
     }
 
     #[allow(dead_code)]
     pub fn all() -> &'static [ThemeId] {
         &[
+            ThemeId::CorsetObsidian,
             ThemeId::TokyoNight,
             ThemeId::CatppuccinMocha,
             ThemeId::GruvboxDark,
@@ -67,7 +73,7 @@ impl ThemeId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureMode {
     LiveSample {
         pid: u32,
@@ -100,6 +106,7 @@ impl CaptureMode {
 pub enum ViewTab {
     Disassembly,
     Stream,
+    Replay,
 }
 
 impl ViewTab {
@@ -107,11 +114,12 @@ impl ViewTab {
         match self {
             ViewTab::Disassembly => ViewTab::Stream,
             ViewTab::Stream => ViewTab::Disassembly,
+            ViewTab::Replay => ViewTab::Disassembly,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InsnCategory {
     ControlFlow,
     CallRet,
@@ -160,7 +168,7 @@ impl InsnCategory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenKind {
     Mnemonic(InsnCategory),
     Register,
@@ -172,13 +180,13 @@ pub enum TokenKind {
     Text,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StyledToken {
     pub text: String,
     pub kind: TokenKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchArc {
     pub from_idx: usize,
     pub to_idx: usize,
@@ -186,11 +194,16 @@ pub struct BranchArc {
     pub is_backwards: bool,
 }
 
-#[derive(Debug, Clone)]
+fn default_cat_tag() -> &'static str {
+    "MISC"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodedInsn {
     pub address: u64,
     pub bytes: Vec<u8>,
     pub category: InsnCategory,
+    #[serde(skip, default = "default_cat_tag")]
     pub category_tag: &'static str,
     pub tokens: Vec<StyledToken>,
     #[allow(dead_code)]
@@ -205,7 +218,7 @@ pub struct DecodedInsn {
     pub cpu_features: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registers {
     pub rax: u64,
     pub rbx: u64,
@@ -294,7 +307,7 @@ impl Registers {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackSlot {
     pub offset: usize,
     pub address: u64,
@@ -397,6 +410,8 @@ pub enum EngineCommand {
     SetSyntax(SyntaxMode),
     RefreshProcesses,
     ClearStream,
+    StartRecording(Option<String>),
+    StopRecording,
     Shutdown,
 }
 
@@ -408,6 +423,9 @@ pub struct SharedViewState {
     pub rate_hz: f32,
     pub is_admin: bool,
     pub logical_cores: usize,
+    pub recording_path: Option<String>,
+    pub recording_frames: u64,
+    pub recording_started_ms: Option<u64>,
     pub version: u64,
 }
 
@@ -421,6 +439,9 @@ impl SharedViewState {
             rate_hz,
             is_admin,
             logical_cores,
+            recording_path: None,
+            recording_frames: 0,
+            recording_started_ms: None,
             version: 0,
         }
     }
